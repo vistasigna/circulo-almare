@@ -1725,19 +1725,43 @@ const TABELA_TAMANHOS_POR_FORMATO = {
   ],
 };
 
+// Famílias que uma obra pode usar ALÉM da própria, aceitando recorte da imagem.
+// A obra panorâmica (16:9, que sai em 265×150) cabe num 3:2 perdendo cerca de
+// 16% da largura — corte pequeno, e em troca ela passa a ter os tamanhos do
+// catálogo corrente (225×150, 180×120, 150×100, 90×60...) em vez de um único
+// tamanho de R$ 5.390. O contrário nao vale: cortar uma 3:2 para panorâmico
+// tira altura do meio da composicao, que e onde a obra costuma viver.
+const FAMILIAS_COM_RECORTE = {
+  '16:9': ['3:2'],
+};
+
 function tamanhosOficiais(formatoRecomendado, raw){
   const bruto = String(formatoRecomendado||'').trim();
   const chave = bruto.replace(/\s+/g,'').replace(/\(adaptar\)/i,'').trim();
 
-  const fmt = arr => arr.map(t => ({...t, label: `${t.largura}×${t.altura}cm`, precoLabel: `R$ ${t.preco.toLocaleString('pt-BR')}`}));
+  const fmt = (arr, recorte) => arr.map(t => ({
+    ...t,
+    recorte: !!recorte,
+    label: `${t.largura}×${t.altura}cm`,
+    precoLabel: `R$ ${t.preco.toLocaleString('pt-BR')}`
+  }));
+
+  // Tamanhos nativos da familia primeiro; os que exigem recorte vem depois,
+  // marcados, para a tela poder avisar que a imagem sera cortada.
+  const daFamilia = familia => {
+    const nativos = fmt(TABELA_TAMANHOS_POR_FORMATO[familia], false);
+    const extras = (FAMILIAS_COM_RECORTE[familia] || [])
+      .flatMap(f => fmt(TABELA_TAMANHOS_POR_FORMATO[f] || [], true));
+    return [...nativos, ...extras];
+  };
 
   // Match direto na tabela oficial (1:1, 3:2, 16:9 exatos)
   if(TABELA_TAMANHOS_POR_FORMATO[chave]){
-    return fmt(TABELA_TAMANHOS_POR_FORMATO[chave]);
+    return daFamilia(chave);
   }
   // 2:3 e 9:16 são as versões verticais de 3:2 e 16:9 (mesma tabela, o filtro de orientação cuida do resto)
-  if(chave === '2:3') return fmt(TABELA_TAMANHOS_POR_FORMATO['3:2']);
-  if(chave === '9:16') return fmt(TABELA_TAMANHOS_POR_FORMATO['16:9']);
+  if(chave === '2:3') return daFamilia('3:2');
+  if(chave === '9:16') return daFamilia('16:9');
 
   // Formato "(adaptar)" ou proporção exótica: extrai a razão e escolhe a família mais próxima
   const m = bruto.match(/([\d.]+)\s*:\s*([\d.]+)/);
@@ -1747,11 +1771,11 @@ function tamanhosOficiais(formatoRecomendado, raw){
     // famílias produzíveis por razão: 1:1 (1.0), 3:2 (1.5), 16:9 (1.78)
     const familias = [['1:1',1.0],['3:2',1.5],['16:9',265/150]];
     familias.sort((a,b)=>Math.abs(razao-a[1])-Math.abs(razao-b[1]));
-    return fmt(TABELA_TAMANHOS_POR_FORMATO[familias[0][0]]);
+    return daFamilia(familias[0][0]);
   }
 
   // Sem formato reconhecível — assume 3:2 como padrão do catálogo (maioria retangular)
-  return fmt(TABELA_TAMANHOS_POR_FORMATO['3:2']);
+  return daFamilia('3:2');
 }
 
 // Analisa a foto do local (onde o quadro vai) + fotos de ambiente com Claude visão.
@@ -2487,7 +2511,11 @@ app.get('/simulador', authMembro, async(req,res)=>{
           html += '<div id="quadro-wrap-'+i+'-'+j+'" style="position:absolute;top:'+posY+'%;left:'+posX+'%;transform:translate(-50%,-50%);width:'+larguraFinal+'%;aspect-ratio:'+(t?t.largura:1)+'/'+(t?t.altura:1)+';'+(c.ajustando?'cursor:move;box-shadow:0 0 0 2px var(--gold);z-index:10;':'z-index:2;')+'">';
           html += '<div id="moldura-real-'+i+'-'+j+'" style="border:1px solid '+molduraCor+';padding:1px;background:#000;box-sizing:border-box;width:100%;height:100%;">';
           html += '<div style="position:relative;width:100%;height:100%;">';
-          html += '<img src="'+p.obra.imagem_preview+'" style="width:100%;height:100%;object-fit:fill;background:#f4f2ee;display:block;" draggable="false">';
+          // cover, nunca fill: quando o tamanho escolhido tem proporcao diferente
+          // da obra, a imagem e RECORTADA (mantendo o centro) em vez de esticada.
+          // Esticar deformaria a obra e mostraria ao arquiteto algo que a producao
+          // nao entrega.
+          html += '<img src="'+p.obra.imagem_preview+'" style="width:100%;height:100%;object-fit:cover;object-position:center;background:#f4f2ee;display:block;" draggable="false">';
           html += '<div style="position:absolute;inset:0;background-image:url('+data.watermark+');background-repeat:repeat;mix-blend-mode:overlay;pointer-events:none;"></div>';
           html += '</div></div></div>';
         });
@@ -2520,9 +2548,14 @@ app.get('/simulador', authMembro, async(req,res)=>{
             html += '<select onchange="mudarTamanho('+i+','+j+',this.value)" style="font-size:11px;background:#0d0d0d;border:1px solid var(--border);color:var(--muted);padding:3px 5px;border-radius:2px;margin-top:3px;max-width:100%;">';
             tamanhos.forEach((tm,idx)=>{
               const sel = (t && tm.largura===t.largura && tm.altura===t.altura) ? 'selected' : '';
-              html += '<option value="'+idx+'" '+sel+'>'+tm.label+'</option>';
+              // tamanho de outra proporcao: a obra entra recortada, e isso precisa
+              // estar dito na propria opcao, nao escondido.
+              html += '<option value="'+idx+'" '+sel+'>'+tm.label+(tm.recorte?' · com recorte':'')+'</option>';
             });
             html += '</select>';
+            if(t && t.recorte){
+              html += '<div style="font-size:10px;color:var(--muted);margin-top:3px;line-height:1.4;">Esta medida tem proporção diferente da obra — a imagem entra recortada pelo centro.</div>';
+            }
           }
           html += '</div>';
           // molduras mini
@@ -3104,7 +3137,7 @@ async function tamanhosDaObra(obraId){
   else if(/horizontal|paisagem/.test(orient)){ const h=tams.filter(t=>t.largura>=t.altura); if(h.length) tams=h; }
   // id derivado do próprio tamanho (120x120 -> 120120): incluir um tamanho novo na tabela nunca muda o id dos
   // outros. Antes era a posição na lista, e um tamanho novo no meio fazia o 150x150 virar o id do 120x120.
-  return tams.map(t=>({ id:t.largura*1000+t.altura, label:t.label, largura:t.largura, altura:t.altura, preco:t.preco }));
+  return tams.map(t=>({ id:t.largura*1000+t.altura, label:t.label, largura:t.largura, altura:t.altura, preco:t.preco, recorte:!!t.recorte }));
 }
 
 async function pegarOuCriarCarrinho(membroId){
