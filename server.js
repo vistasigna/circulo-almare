@@ -1704,26 +1704,46 @@ function extrairTamanhos(raw){
 // Tabela oficial de tamanhos por proporção — fonte de verdade fixa, porque o campo de texto
 // preenchido no cadastro (tamanhos_recomendados) é inconsistente e não reflete o catálogo real
 // de tamanhos que a ALMARE efetivamente produz para cada proporção de obra.
-const TABELA_TAMANHOS_POR_FORMATO = {
-  '1:1': [
-    {largura:25, altura:25, preco:299},
-    {largura:40, altura:40, preco:449},
-    {largura:70, altura:70, preco:899},
-    {largura:120, altura:120, preco:1890},
-    {largura:150, altura:150, preco:2890},
-  ],
-  '3:2': [
-    {largura:60, altura:40, preco:519}, {largura:40, altura:60, preco:519},
-    {largura:90, altura:60, preco:819}, {largura:60, altura:90, preco:819},
-    {largura:120, altura:80, preco:1349}, {largura:80, altura:120, preco:1349},
-    {largura:150, altura:100, preco:1790}, {largura:100, altura:150, preco:1790},
-    {largura:180, altura:120, preco:2190}, {largura:120, altura:180, preco:2190},
-    {largura:225, altura:150, preco:3690}, {largura:150, altura:225, preco:3690},
-  ],
-  '16:9': [
-    {largura:265, altura:150, preco:5390}, {largura:150, altura:265, preco:5390},
-  ],
-};
+// A tabela vem do banco (almare_tamanhos), que e a FONTE UNICA desde 04/12/2026.
+// Antes ela estava escrita a mao aqui e divergia do painel, do prompt da IA e da
+// propria tabela do banco: o simulador vendia 120x120 e 265x150 que nenhuma
+// outra parte do sistema conhecia. Agora mudar preco ou tamanho e no painel.
+//
+// Cada medida cadastrada gera as duas orientacoes (90x60 e 60x90); o filtro de
+// orientacao da obra escolhe qual aparece. Medida quadrada entra uma vez so.
+let TABELA_TAMANHOS_POR_FORMATO = {};
+let tamanhosCarregadosEm = 0;
+const TAMANHOS_TTL_MS = 5 * 60 * 1000;
+
+async function carregarTamanhos(){
+  const r = await pool.query(`
+    SELECT formato, largura_cm, altura_cm, preco_num
+    FROM almare_tamanhos
+    WHERE ativo AND largura_cm IS NOT NULL AND altura_cm IS NOT NULL AND preco_num IS NOT NULL
+    ORDER BY formato, largura_cm, altura_cm
+  `);
+  const tabela = {};
+  for(const t of r.rows){
+    const L = Number(t.largura_cm), A = Number(t.altura_cm), P = Number(t.preco_num);
+    const lista = (tabela[t.formato] = tabela[t.formato] || []);
+    lista.push({ largura:L, altura:A, preco:P });
+    if(L !== A) lista.push({ largura:A, altura:L, preco:P });
+  }
+  if(Object.keys(tabela).length){
+    TABELA_TAMANHOS_POR_FORMATO = tabela;
+    tamanhosCarregadosEm = Date.now();
+  }
+  return TABELA_TAMANHOS_POR_FORMATO;
+}
+
+// Mantem a tabela fresca sem ir ao banco a cada consulta de tamanho.
+async function garantirTamanhos(){
+  if(Date.now() - tamanhosCarregadosEm > TAMANHOS_TTL_MS){
+    try { await carregarTamanhos(); }
+    catch(e){ console.error('Catalogo de tamanhos: falha ao ler do banco —', e.message); }
+  }
+  return TABELA_TAMANHOS_POR_FORMATO;
+}
 
 // Famílias que uma obra pode usar ALÉM da própria, aceitando recorte da imagem.
 // A obra panorâmica (16:9, que sai em 265×150) cabe num 3:2 perdendo cerca de
@@ -1749,11 +1769,24 @@ function tamanhosOficiais(formatoRecomendado, raw){
   // Tamanhos nativos da familia primeiro; os que exigem recorte vem depois,
   // marcados, para a tela poder avisar que a imagem sera cortada.
   const daFamilia = familia => {
-    const nativos = fmt(TABELA_TAMANHOS_POR_FORMATO[familia], false);
+    const nativos = fmt(TABELA_TAMANHOS_POR_FORMATO[familia] || [], false);
     const extras = (FAMILIAS_COM_RECORTE[familia] || [])
       .flatMap(f => fmt(TABELA_TAMANHOS_POR_FORMATO[f] || [], true));
     return [...nativos, ...extras];
   };
+
+  // Proporcao real de cada familia, medida nas medidas cadastradas — assim,
+  // mudar o panoramico no painel muda tambem a conta de qual familia e a mais
+  // proxima. Nada de razao escrita a mao em paralelo com o catalogo.
+  const familiasDoCatalogo = () => Object.entries(TABELA_TAMANHOS_POR_FORMATO)
+    .map(([nome, lista]) => {
+      const razoes = lista
+        .map(t => Math.max(t.largura, t.altura) / Math.min(t.largura, t.altura))
+        .filter(r => isFinite(r) && r > 0);
+      if(!razoes.length) return null;
+      return [nome, razoes.reduce((a,b)=>a+b,0) / razoes.length];
+    })
+    .filter(Boolean);
 
   // Match direto na tabela oficial (1:1, 3:2, 16:9 exatos)
   if(TABELA_TAMANHOS_POR_FORMATO[chave]){
@@ -1768,8 +1801,9 @@ function tamanhosOficiais(formatoRecomendado, raw){
   if(m){
     let razao = parseFloat(m[1]) / parseFloat(m[2]);
     if(razao < 1) razao = 1/razao; // normaliza vertical pra comparar proporção (1.5, 1.78, etc)
-    // famílias produzíveis por razão: 1:1 (1.0), 3:2 (1.5), 16:9 (1.78)
-    const familias = [['1:1',1.0],['3:2',1.5],['16:9',265/150]];
+    // famílias produzíveis, com a razão medida no proprio catalogo do banco
+    const familias = familiasDoCatalogo();
+    if(!familias.length) return [];
     // Distancia MULTIPLICATIVA (log da razao), nao subtracao. Proporcao e razao:
     // por subtracao, 1.25 fica a 0.25 do 1:1 e a 0.25 do 3:2 — empate exato, que
     // o sort desempatava pela ordem da lista e jogava a obra para o quadrado.
@@ -2847,6 +2881,7 @@ app.get('/simulador', authMembro, async(req,res)=>{
 
 // POST — processa a análise
 app.post('/simulador/analisar', authMembro, async(req,res)=>{
+  await garantirTamanhos();
   try{
     const { foto_local, fotos_ambiente, parede_largura, parede_altura, finalidade, destaque, pref_paleta, observacao } = req.body;
     if(!foto_local) return res.json({ erro:'Nenhuma foto do local recebida.' });
@@ -2986,6 +3021,7 @@ app.post('/simulador/analisar', authMembro, async(req,res)=>{
 // Rota que devolve todas as obras (pra galeria de troca de obra no simulador)
 app.get('/simulador/obras', authMembro, async(req,res)=>{
   try{
+    await garantirTamanhos();
     const obras = await pool.query(`
       SELECT id, codigo, nome, colecao, formato_recomendado, orientacao,
              tamanhos_recomendados, imagem_preview
@@ -3136,6 +3172,7 @@ const MOLDURA_NOME = { preta:'Preta', carvalho:'Carvalho', aco_escovado:'Aço es
 
 // Retorna os tamanhos de uma obra (com id sequencial pro select), respeitando orientação
 async function tamanhosDaObra(obraId){
+  await garantirTamanhos();
   const o = await pool.query(`SELECT formato_recomendado, tamanhos_recomendados, orientacao FROM almare_obras WHERE id=$1 AND ${OBRA_VISIVEL}`,[obraId]);
   if(!o.rows.length) return [];
   let tams = tamanhosOficiais(o.rows[0].formato_recomendado, o.rows[0].tamanhos_recomendados);
@@ -5649,6 +5686,12 @@ app.listen(PORT,()=>{
   console.log(`Círculo ALMARE rodando na porta ${PORT}`);
   if(!infinitepay.configurado()) console.error('[PAGAMENTO] ATENÇÃO: INFINITEPAY_HANDLE não está configurado — ninguém conseguirá pagar até essa variável ser definida no Railway.');
   garantirTabelas().finally(garantirColunasPagamento);
+  // Catalogo de tamanhos: carrega assim que sobe, para a primeira simulacao
+  // ja encontrar a tabela pronta.
+  carregarTamanhos()
+    .then(t => console.log('Catálogo de tamanhos carregado do banco:',
+      Object.entries(t).map(([f,l])=>`${f}=${l.length}`).join(' ') || 'VAZIO'))
+    .catch(e => console.error('Catálogo de tamanhos: falha ao carregar —', e.message));
 // Bling: renova o acesso sozinho (1ª checagem 1 min após subir, depois a cada 2h)
 setTimeout(manterBlingRenovado, 60*1000);
 setInterval(manterBlingRenovado, 2*60*60*1000);
