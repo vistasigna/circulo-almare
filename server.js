@@ -413,11 +413,85 @@ async function salvarContatoBling(dados, blingId) {
 }
 
 
-// ─── BLING — contato do membro: automático e sem duplicidade ─────────────────
-// Um só caminho pra criar/vincular o contato do membro (cadastro, completar cadastro, meus dados, venda e a
-// rotina automática). Trava por membro (dois processos nunca criam o mesmo contato ao mesmo tempo); procura
-// pelo CPF/CNPJ antes de criar (se já existe no Bling, só vincula e atualiza); só entra no Bling quem tem
-// CPF/CNPJ (sem documento não há como evitar duplicata nem emitir nota).
+// ─── CADASTRO DO GRUPO (Vista Signa) — o contato do membro mora lá ──────────
+// O Bling está sendo desativado: o cadastro único do grupo é a tabela "pessoas" do Vista Signa.
+// Daqui o Círculo só grava — o Vista Signa é que decide se acha, completa ou cria, e nunca duplica
+// (POST /api/integracao/erp/pessoas é idempotente: acha pelo CPF/CNPJ, ou pelo vínculo circulo:m<id>).
+// Então todo o trabalho que o Círculo fazia à mão (procurar por documento, achar contato legado, decidir
+// entre criar e atualizar) saiu daqui: virou uma chamada só.
+const VISTA_SIGNA_BASE_URL = process.env.VISTA_SIGNA_BASE_URL || 'https://vistasigna.com.br';
+const VISTA_SIGNA_TOKEN = process.env.VISTA_SIGNA_TOKEN || '';
+const TRAVA_CADASTRO_MEMBRO = 71002;
+
+async function gravarPessoaVistaSigna(dados){
+  if (!VISTA_SIGNA_TOKEN) throw new Error('integração com o Vista Signa não configurada (falta VISTA_SIGNA_TOKEN)');
+  const resp = await fetch(VISTA_SIGNA_BASE_URL + '/api/integracao/erp/pessoas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'x-integracao-token': VISTA_SIGNA_TOKEN },
+    body: JSON.stringify(dados),
+    signal: AbortSignal.timeout(15000)
+  });
+  let d = null;
+  try { d = await resp.json(); } catch (e) { d = null; }
+  if (!resp.ok) throw new Error((d && d.erro) || ('o Vista Signa respondeu ' + resp.status));
+  if (!d || !d.id) throw new Error('o Vista Signa não devolveu o número do cadastro');
+  return d;
+}
+
+// Trava por membro: duas chamadas ao mesmo tempo (cadastro + rotina automática) nunca gravam em paralelo.
+async function garantirCadastroMembro(membroId){
+  const client = await pool.connect();
+  try {
+    await client.query('SELECT pg_advisory_lock($1,$2)', [TRAVA_CADASTRO_MEMBRO, membroId]);
+    const m = (await client.query('SELECT * FROM circulo_membros WHERE id=$1', [membroId])).rows[0];
+    if (!m) return null;
+    const doc = String(m.documento || '').replace(/\D/g, '');
+    // Sem CPF/CNPJ e sem cadastro ainda: espera completar (sem documento não há como emitir nota).
+    if (!m.vista_signa_id && doc.length < 11) return null;
+
+    const d = await gravarPessoaVistaSigna({
+      origem: 'circulo', origem_id: 'm' + m.id,
+      nome: m.nome, email: m.email, documento: m.documento, ie: m.ie,
+      telefone: m.celular || m.telefone,
+      cep: m.cep, endereco: m.endereco, numero: m.numero, complemento: m.complemento,
+      bairro: m.bairro, cidade: m.cidade, uf: m.estado
+    });
+
+    await client.query('UPDATE circulo_membros SET vista_signa_id=$1, vista_signa_erro=NULL, vista_signa_erro_em=NULL WHERE id=$2', [String(d.id), membroId]);
+    return String(d.id);
+  } catch (e) {
+    await client.query('UPDATE circulo_membros SET vista_signa_erro=$1, vista_signa_erro_em=NOW() WHERE id=$2', [String(e.message).slice(0, 300), membroId]).catch(() => {});
+    throw e;
+  } finally {
+    await client.query('SELECT pg_advisory_unlock($1,$2)', [TRAVA_CADASTRO_MEMBRO, membroId]).catch(() => {});
+    client.release();
+  }
+}
+
+// Em segundo plano (nunca segura a tela do membro); se falhar, a rotina automática tenta de novo
+function sincronizarMembroEmSegundoPlano(membroId){
+  setImmediate(() => garantirCadastroMembro(membroId).catch(e => console.error('Cadastro do grupo, membro ' + membroId + ':', e.message)));
+}
+
+// Rotina automática: pega quem ficou pendente (cadastro completo, sem vínculo) — nada de botão
+let _sincronizandoCadastros = false;
+async function sincronizarPendentesCadastro(){
+  if (_sincronizandoCadastros) return;
+  if (!VISTA_SIGNA_TOKEN) return;
+  _sincronizandoCadastros = true;
+  try {
+    const pend = await pool.query(`SELECT id FROM circulo_membros WHERE vista_signa_id IS NULL AND length(regexp_replace(COALESCE(documento,''),'\\D','','g')) >= 11 ORDER BY id LIMIT 20`);
+    for (const r of pend.rows) {
+      try { await garantirCadastroMembro(r.id); } catch (e) { console.error('Cadastro do grupo, membro ' + r.id + ':', e.message); }
+      await new Promise(ok => setTimeout(ok, 300));
+    }
+  } catch (e) { console.error('Rotina de cadastros do grupo:', e.message); }
+  finally { _sincronizandoCadastros = false; }
+}
+
+// ─── BLING — contato do membro (DESLIGADO) ──────────────────────────────────
+// Guardado só para consulta enquanto o Bling não é encerrado de vez: nada mais chama isto para
+// contato de membro. Quem vale é garantirCadastroMembro, acima.
 const TRAVA_CONTATO_BLING = 71001;
 function normNome(s){ return String(s||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9 ]+/g,' ').replace(/\s+/g,' ').trim(); }
 async function garantirContatoBlingMembro(membroId){
@@ -1152,8 +1226,8 @@ app.post('/cadastro-passo2', async (req,res) => {
     // Registra convite
     if (convite_id) await pool.query('UPDATE circulo_convites SET usos=usos+1 WHERE id=$1',[convite_id]);
 
-    // Bling: automático, em segundo plano, sem duplicar
-    sincronizarMembroBlingEmSegundoPlano(mid);
+    // Cadastro do grupo (Vista Signa): automático, em segundo plano, sem duplicar
+    sincronizarMembroEmSegundoPlano(mid);
 
     // Funil de arquitetos: veio da página /arquitetos (ou de anúncio)? registra o cadastro e guarda a origem
     if (req.cookies && (req.cookies.circulo_intencao_convenio || req.cookies.circulo_origem)) {
@@ -1483,8 +1557,8 @@ app.post('/completar-cadastro', authMembro, async(req,res)=>{
       `UPDATE circulo_membros SET documento=$1,telefone=$2,celular=$3,cep=$4,endereco=$5,numero=$6,complemento=$7,bairro=$8,cidade=$9,estado=$10 WHERE id=$11`,
       [documento.trim(), telefone||null, celular||null, cep, endereco||null, numero, complemento||null, bairro||null, cidade||null, estado||null, req.membro.id]
     );
-    // Bling: automático, em segundo plano, sem duplicar
-    sincronizarMembroBlingEmSegundoPlano(req.membro.id);
+    // Cadastro do grupo (Vista Signa): automático, em segundo plano, sem duplicar
+    sincronizarMembroEmSegundoPlano(req.membro.id);
     res.redirect('/portal');
   }catch(e){
     res.redirect('/completar-cadastro?erro='+encodeURIComponent(e.message));
@@ -1558,8 +1632,8 @@ app.post('/meus-dados', authMembro, async(req,res)=>{
       [email.trim(), telefone||null, celular||null, cep||null, endereco||null, numero||null, complemento||null, bairro||null, cidade||null, estado||null, req.membro.id]
     );
 
-    // Bling: atualiza o mesmo contato (ou vincula/cria uma única vez), em segundo plano
-    sincronizarMembroBlingEmSegundoPlano(req.membro.id);
+    // Cadastro do grupo (Vista Signa): completa o mesmo cadastro, em segundo plano
+    sincronizarMembroEmSegundoPlano(req.membro.id);
 
     // Se o e-mail mudou, renova o token com o e-mail novo
     const token = gerarToken({id:req.membro.id, nome:req.membro.nome, email: email.trim()});
@@ -5080,7 +5154,7 @@ app.get('/admin/bling/duplicados.json', authAdmin, async (req, res) => {
 
 app.post('/admin/bling/sincronizar', authAdmin, async (req, res) => {
   // Não há mais botão: a sincronização é automática. A rota fica só por compatibilidade e não duplica nada.
-  await sincronizarPendentesBling();
+  await sincronizarPendentesCadastro();
   res.redirect('/admin');
 });
 
@@ -5130,17 +5204,25 @@ app.get('/admin/modelos-3d', authAdmin, async(req,res)=>{
 const instagramAlmare = require('./almare-instagram')(app, { pool, authAdmin, html, esc });
 require('./almare-fila')(app, { pool, authAdmin, html, esc, instagram: instagramAlmare });
 app.get('/admin',authAdmin,async(req,res)=>{
-  // Estado REAL da conexão (testa de verdade no Bling), não só "um dia foi autorizado"
-  const blingStatus = await testarConexaoBling().catch(e=>({conectado:true, ok:false, motivo:e.message}));
-  const blingConectado = blingStatus.conectado && blingStatus.ok;
+  // Estado REAL do cadastro do grupo: grava uma pessoa de teste? Não basta "tem token".
+  const cadastroStatus = await (async () => {
+    if (!VISTA_SIGNA_TOKEN) return { ligado:false, ok:false, motivo:'falta a chave de integração (VISTA_SIGNA_TOKEN)' };
+    try {
+      const r = await fetch(VISTA_SIGNA_BASE_URL + '/api/integracao/erp/pessoas?q=' + Date.now(),
+        { headers:{ Accept:'application/json', 'x-integracao-token': VISTA_SIGNA_TOKEN }, signal: AbortSignal.timeout(8000) });
+      if (!r.ok) throw new Error('o Vista Signa respondeu ' + r.status);
+      return { ligado:true, ok:true };
+    } catch (e) { return { ligado:true, ok:false, motivo:e.message }; }
+  })();
+  const cadastroOk = cadastroStatus.ligado && cadastroStatus.ok;
   const fmtDataHora = d => d ? new Date(d).toLocaleString('pt-BR',{timeZone:'America/Fortaleza',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '';
   const situacaoContatos = await pool.query(`SELECT
-      COUNT(*) FILTER (WHERE bling_id IS NULL AND length(regexp_replace(COALESCE(documento,''),'\\D','','g')) >= 11 AND bling_erro IS NULL) AS aguardando,
-      COUNT(*) FILTER (WHERE bling_id IS NULL AND length(regexp_replace(COALESCE(documento,''),'\\D','','g')) < 11) AS sem_documento,
-      COUNT(*) FILTER (WHERE bling_id IS NULL AND bling_erro IS NOT NULL) AS com_erro
+      COUNT(*) FILTER (WHERE vista_signa_id IS NULL AND length(regexp_replace(COALESCE(documento,''),'\\D','','g')) >= 11 AND vista_signa_erro IS NULL) AS aguardando,
+      COUNT(*) FILTER (WHERE vista_signa_id IS NULL AND length(regexp_replace(COALESCE(documento,''),'\\D','','g')) < 11) AS sem_documento,
+      COUNT(*) FILTER (WHERE vista_signa_id IS NULL AND vista_signa_erro IS NOT NULL) AS com_erro
     FROM circulo_membros`).catch(()=>({rows:[{aguardando:0,sem_documento:0,com_erro:0}]}));
   const sc = situacaoContatos.rows[0];
-  const errosContatos = parseInt(sc.com_erro) ? (await pool.query(`SELECT nome, bling_erro FROM circulo_membros WHERE bling_id IS NULL AND bling_erro IS NOT NULL ORDER BY bling_erro_em DESC LIMIT 5`)).rows : [];
+  const errosContatos = parseInt(sc.com_erro) ? (await pool.query(`SELECT nome, vista_signa_erro FROM circulo_membros WHERE vista_signa_id IS NULL AND vista_signa_erro IS NOT NULL ORDER BY vista_signa_erro_em DESC LIMIT 5`)).rows : [];
   // Funções pendentes de aprovação
   // Funil de arquitetos — últimos 30 dias, total e por origem (campanha do anúncio)
   const funilSql = `SELECT COUNT(DISTINCT visitante) FILTER (WHERE evento='visita') AS visitantes,
@@ -5242,25 +5324,19 @@ app.get('/admin',authAdmin,async(req,res)=>{
       ${funilOrigem.length ? `<table style="width:100%;margin-top:14px;font-size:12px;"><tr style="color:var(--muted);text-align:left"><th>Origem (utm)</th><th>Visitantes</th><th>Cliques</th><th>Cadastros</th><th>Pedidos</th><th>Aprovados</th></tr>${funilOrigem.map(o => `<tr><td>${esc(o.origem)}</td><td>${o.visitantes}</td><td>${o.cliques}</td><td>${o.cadastros}</td><td>${o.pedidos}</td><td>${o.aprovados}</td></tr>`).join('')}</table>` : `<p style="font-size:12px;color:var(--muted);margin-top:12px;">Sem visitas ainda. Para separar por anúncio, use no link: almare.art.br/arquitetos?utm_source=instagram&amp;utm_campaign=nome-do-video</p>`}
     </div>
     <div>
-        <strong>Conexão Bling do Círculo</strong><br>
-        ${blingConectado
-          ? `<span style="font-size:12px;color:#7fd8a0">✓ Conectado e funcionando</span><br><span style="font-size:11px;color:var(--muted)">O acesso é renovado sozinho${blingStatus.renovadoEm ? ' · última renovação ' + fmtDataHora(blingStatus.renovadoEm) : ''}. Não precisa reconectar.</span>`
-          : blingStatus.conectado
-            ? `<span style="font-size:12px;color:#ff8a8a">⚠ A conexão com o Bling parou de funcionar</span><br><span style="font-size:11px;color:var(--muted)">Motivo: ${esc(blingStatus.motivo||'desconhecido')}. Clique em Reconectar.</span>`
-            : `<span style="font-size:12px;color:var(--muted)">⚠ Não conectado — cadastros e pedidos não sincronizam com o Bling</span>`}
-        ${blingConectado ? `<br><span style="font-size:11px;color:var(--muted)">Cadastros entram no Bling sozinhos, sem duplicar.${parseInt(sc.aguardando) ? ' ' + sc.aguardando + ' entrando agora (alguns minutos).' : ''}${parseInt(sc.sem_documento) ? ' ' + sc.sem_documento + ' sem CPF/CNPJ ainda — entram quando completarem o cadastro.' : ''}</span>` : ''}
-        ${errosContatos.length ? `<br><span style="font-size:11px;color:#ff8a8a">Não entraram no Bling (o sistema tenta de novo a cada 5 min): ${errosContatos.map(x=>esc(x.nome)+' — '+esc(x.bling_erro)).join('; ')}</span>` : ''}
-      </div>
-      <div style="display:flex;gap:8px">
-
-        ${blingConectado
-          ? `<a href="/auth/bling/conectar" style="font-size:11px;color:var(--muted);text-decoration:underline;align-self:center;">refazer conexão</a>`
-          : `<a href="/auth/bling/conectar" class="btn btn-primary" style="padding:8px 16px;font-size:11px;">${blingStatus.conectado?'Reconectar agora':'Conectar Bling'}</a>`}
+        <strong>Cadastro do grupo (Vista Signa)</strong><br>
+        ${cadastroOk
+          ? `<span style="font-size:12px;color:#7fd8a0">✓ Ligado e funcionando</span><br><span style="font-size:11px;color:var(--muted)">Cada membro entra no cadastro único do grupo, no painel do Vista Signa. Nada a reconectar.</span>`
+          : cadastroStatus.ligado
+            ? `<span style="font-size:12px;color:#ff8a8a">⚠ O Vista Signa não está respondendo</span><br><span style="font-size:11px;color:var(--muted)">Motivo: ${esc(cadastroStatus.motivo||'desconhecido')}. O Círculo tenta de novo a cada 5 min, sozinho.</span>`
+            : `<span style="font-size:12px;color:var(--muted)">⚠ Não ligado — ${esc(cadastroStatus.motivo||'')}; os cadastros ficam só aqui</span>`}
+        ${cadastroOk ? `<br><span style="font-size:11px;color:var(--muted)">Os cadastros entram sozinhos, sem duplicar.${parseInt(sc.aguardando) ? ' ' + sc.aguardando + ' entrando agora (alguns minutos).' : ''}${parseInt(sc.sem_documento) ? ' ' + sc.sem_documento + ' sem CPF/CNPJ ainda — entram quando completarem o cadastro.' : ''}</span>` : ''}
+        ${errosContatos.length ? `<br><span style="font-size:11px;color:#ff8a8a">Não entraram (o sistema tenta de novo a cada 5 min): ${errosContatos.map(x=>esc(x.nome)+' — '+esc(x.vista_signa_erro)).join('; ')}</span>` : ''}
       </div>
     </div>
     ${req.query.bling_sync !== undefined ? `
     <div class="card" style="margin-bottom:24px;background:rgba(0,255,150,0.05);">
-      <strong>Sincronização concluída:</strong> ${req.query.bling_sync} membro(s) enviado(s) ao Bling com sucesso.
+      <strong>Sincronização concluída:</strong> ${req.query.bling_sync} membro(s) enviado(s) ao cadastro do grupo com sucesso.
       ${req.query.bling_falhas ? `<br><span style="font-size:12px;color:var(--muted)">Falharam: ${decodeURIComponent(req.query.bling_falhas)}</span>` : ''}
     </div>` : ''}
     ${aguardando.rows.length?`
@@ -5576,6 +5652,10 @@ async function garantirTabelas(){
     // Dados do membro reaproveitados no faturamento
     await pool.query(`ALTER TABLE circulo_membros ADD COLUMN IF NOT EXISTS bling_id VARCHAR(50);`).catch(()=>{});
     await pool.query(`ALTER TABLE circulo_membros ADD COLUMN IF NOT EXISTS bling_erro TEXT;`).catch(()=>{});
+    // Cadastro do grupo (tabela "pessoas" do Vista Signa) — substitui o contato no Bling
+    await pool.query(`ALTER TABLE circulo_membros ADD COLUMN IF NOT EXISTS vista_signa_id VARCHAR(20);`).catch(()=>{});
+    await pool.query(`ALTER TABLE circulo_membros ADD COLUMN IF NOT EXISTS vista_signa_erro TEXT;`).catch(()=>{});
+    await pool.query(`ALTER TABLE circulo_membros ADD COLUMN IF NOT EXISTS vista_signa_erro_em TIMESTAMPTZ;`).catch(()=>{});
     // Funil de arquitetos: cada etapa registrada (visita, clique, cadastro, pedido, aprovado) com a origem (utm)
     await pool.query(`CREATE TABLE IF NOT EXISTS circulo_funil (id SERIAL PRIMARY KEY, evento VARCHAR(20), visitante VARCHAR(40), origem VARCHAR(120), membro_id INTEGER, criado_em TIMESTAMP DEFAULT NOW())`).catch(()=>{});
     await pool.query(`CREATE INDEX IF NOT EXISTS circulo_funil_data ON circulo_funil (criado_em)`).catch(()=>{});
@@ -5692,11 +5772,11 @@ app.listen(PORT,()=>{
     .then(t => console.log('Catálogo de tamanhos carregado do banco:',
       Object.entries(t).map(([f,l])=>`${f}=${l.length}`).join(' ') || 'VAZIO'))
     .catch(e => console.error('Catálogo de tamanhos: falha ao carregar —', e.message));
-// Bling: renova o acesso sozinho (1ª checagem 1 min após subir, depois a cada 2h)
+// Bling: renova o acesso sozinho. Os CONTATOS de membro já não vão mais para lá (vão para o cadastro
+// do grupo, abaixo) — o que ainda usa o Bling é só o pedido de venda, por enquanto.
 setTimeout(manterBlingRenovado, 60*1000);
 setInterval(manterBlingRenovado, 2*60*60*1000);
-// Contatos de membros: entram no Bling sozinhos (1ª rodada 90 s após subir, depois a cada 5 min)
-setTimeout(sincronizarPendentesBling, 90*1000);
-setTimeout(completarContatosAntigosBling, 150*1000);
-setInterval(sincronizarPendentesBling, 5*60*1000);
+// Cadastro do grupo (Vista Signa): os membros entram sozinhos (1ª rodada 90 s após subir, depois a cada 5 min)
+setTimeout(sincronizarPendentesCadastro, 90*1000);
+setInterval(sincronizarPendentesCadastro, 5*60*1000);
 });
