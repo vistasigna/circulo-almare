@@ -1770,7 +1770,14 @@ function tamanhosOficiais(formatoRecomendado, raw){
     if(razao < 1) razao = 1/razao; // normaliza vertical pra comparar proporção (1.5, 1.78, etc)
     // famílias produzíveis por razão: 1:1 (1.0), 3:2 (1.5), 16:9 (1.78)
     const familias = [['1:1',1.0],['3:2',1.5],['16:9',265/150]];
-    familias.sort((a,b)=>Math.abs(razao-a[1])-Math.abs(razao-b[1]));
+    // Distancia MULTIPLICATIVA (log da razao), nao subtracao. Proporcao e razao:
+    // por subtracao, 1.25 fica a 0.25 do 1:1 e a 0.25 do 3:2 — empate exato, que
+    // o sort desempatava pela ordem da lista e jogava a obra para o quadrado.
+    // Era por isso que a ALM-069 (vertical 1.25:1) so oferecia tamanhos quadrados.
+    // Em escala de razao, 1.25 esta mais perto de 3:2 (0.182) que de 1:1 (0.223),
+    // que e o que o olho ve: a obra e retangular, nao quadrada.
+    const distancia = fam => Math.abs(Math.log(razao / fam));
+    familias.sort((a,b)=>distancia(a[1])-distancia(b[1]));
     return daFamilia(familias[0][0]);
   }
 
