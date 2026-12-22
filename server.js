@@ -70,9 +70,14 @@ async function authMembro(req, res, next) {
 
   if (ROTAS_LIVRES_CADASTRO_INCOMPLETO.includes(req.path)) return next();
   try {
-    const r = await pool.query('SELECT documento, cep, numero FROM circulo_membros WHERE id=$1',[req.membro.id]);
+    const r = await pool.query('SELECT documento, cep, numero, apelido FROM circulo_membros WHERE id=$1',[req.membro.id]);
     if (r.rows.length && (!r.rows[0].documento || !r.rows[0].cep || !r.rows[0].numero)) {
       return res.redirect('/completar-cadastro');
+    }
+    // Falta o "como gosta de ser chamado": pergunta uma vez, ao abrir uma página, e devolve a pessoa pra onde ela ia.
+    // Nunca no meio de pagamento, de envio de formulário ou de chamada interna da tela.
+    if (r.rows.length && !r.rows[0].apelido && req.method === 'GET' && req.path !== '/como-chamar' && !/^\/pedido-interno\//.test(req.path) && String(req.headers.accept||'').includes('text/html')) {
+      return res.redirect('/como-chamar?voltar=' + encodeURIComponent(req.originalUrl));
     }
   } catch(e){ console.error('Checar cadastro completo:', e.message); }
   next();
@@ -4996,6 +5001,28 @@ app.post('/sugestoes',authMembro,async(req,res)=>{
 });
 
 // ─── CONVIDAR ─────────────────────────────────────────────────────────────────
+const destinoInterno = v => /^\/(?![\/\\])[^\s\\]*$/.test(String(v||'')) ? String(v) : '/portal';
+app.get('/como-chamar', authMembro, async(req,res)=>{
+  const voltar = destinoInterno(req.query.voltar);
+  const m = (await pool.query('SELECT nome, apelido FROM circulo_membros WHERE id=$1',[req.membro.id])).rows[0];
+  if(!m || m.apelido) return res.redirect(voltar);
+  res.send(html('Como podemos chamar você?',`<div class="container-sm" style="padding:24px 0 64px;">
+    <h2 style="font-size:36px;line-height:1.1;margin-bottom:14px;">Como podemos chamar você?</h2>
+    <p style="color:#b5ad9f;font-size:15px;line-height:1.7;margin-bottom:28px;">Seu cadastro está em nome de ${esc(m.nome)}. Conte o nome do dia a dia, aquele que as pessoas usam com você. É com ele que os seus convites chegam assinados.</p>
+    ${req.query.erro?'<div class="msg-erro" role="alert">Escreva o nome como você gosta de ser chamado.</div>':''}
+    <form method="POST" action="/como-chamar">
+      <input type="hidden" name="voltar" value="${esc(voltar)}">
+      <div class="field"><label for="apelido">Como gosta de ser chamado</label><input id="apelido" name="apelido" required maxlength="40" autofocus autocomplete="nickname" placeholder="Ex.: Júnior" style="font-size:18px;padding:16px;"></div>
+      <button class="btn btn-primary btn-full">Continuar</button>
+    </form>
+    <p style="color:#a49c8e;font-size:13px;margin-top:18px;">Você pode mudar depois em Meus dados.</p></div>`,true));
+});
+app.post('/como-chamar', authMembro, async(req,res)=>{
+  const voltar = destinoInterno(req.body.voltar), apelido = nomeConvidado(req.body.apelido);
+  if(!apelido) return res.redirect('/como-chamar?erro=1&voltar='+encodeURIComponent(voltar));
+  await pool.query('UPDATE circulo_membros SET apelido=$1 WHERE id=$2',[apelido, req.membro.id]);
+  res.redirect(voltar);
+});
 app.post('/meu-convite/nome',authMembro,async(req,res)=>{
   try{ const apelido=nomeConvidado(req.body.apelido); await pool.query('UPDATE circulo_membros SET apelido=$1 WHERE id=$2',[apelido||null, req.membro.id]); res.json({ apelido }); }
   catch(e){ console.error('Salvar apelido:', e.message); res.status(500).json({ erro:'Não foi possível salvar agora.' }); }

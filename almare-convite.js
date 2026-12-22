@@ -322,7 +322,7 @@ var b=document.getElementById('fechar'); b.onpointerenter=b.onfocus=b.onpointerd
           'Guardei um lugar para você no Círculo ALMARE, um grupo de pessoas que vive perto da arte e das obras '+(daCasa?'que a gente cria aqui em Teresina.':'da ALMARE.')+'\\n\\n'+
           (n?'O seu convite foi desenhado a partir do seu nome. Abra com calma:':'O seu convite está aqui. Abra com calma:')+'\\n'+link();
         $('cv-ver').href=link();
-        if($('cv-nota')) $('cv-nota').textContent=daCasa?'Quem entrar por este convite não fica ligado a nenhum especificador.':'Quem entrar por este convite fica ligado a '+o.nome+', e as compras dessa pessoa geram comissão para ele(a).';
+        if($('cv-nota')) $('cv-nota').textContent=daCasa?'Quem entrar por este convite não fica ligado a nenhum especificador.':'Quem entrar por este convite fica ligado a '+(o.nome!==o.completo?o.nome+' ('+o.completo+')':o.nome)+', e as compras dessa pessoa geram comissão para ele(a).';
       }
       // Nome pelo qual quem convida é conhecido: grava sozinho e já entra na mensagem e no convite
       function chamado(){ var o=atual(); $('cv-chamado').hidden=!o.salvar; if(!o.salvar) return; $('cv-rotulo').textContent=o.eu?'Como você gosta de ser chamado':'Como '+o.completo+' é conhecido(a)'; $('cv-apelido').value=o.apelido;

@@ -22,7 +22,9 @@ module.exports = function montar(app, d) {
   const selo = s => { const x = STATUS[s] || [s, 'badge-muted']; return `<span class="badge ${x[1]}" style="white-space:nowrap;">${esc(x[0])}</span>`; };
 
   const SQL_ESPECIFICADOR = `EXISTS (SELECT 1 FROM circulo_membro_funcoes mf JOIN circulo_funcoes f ON f.id=mf.funcao_id WHERE mf.membro_id=m.id AND mf.ativo=true AND f.slug='especificador')`;
-  const especificadores = async () => (await pool.query(`SELECT m.id, m.nome, m.apelido, m.cidade FROM circulo_membros m WHERE ${SQL_ESPECIFICADOR} ORDER BY m.nome`)).rows;
+  // No controle do admin vão sempre os dois nomes: "Júnior (José Bezerra)", porque pode haver mais de um Júnior
+  const DOIS_NOMES = a => `CASE WHEN COALESCE(${a}.apelido,'')<>'' AND LOWER(${a}.apelido)<>LOWER(${a}.nome) THEN ${a}.apelido || ' (' || ${a}.nome || ')' ELSE ${a}.nome END`;
+  const especificadores = async () => (await pool.query(`SELECT m.id, m.nome, m.apelido, ${DOIS_NOMES('m')} AS dois, m.cidade FROM circulo_membros m WHERE ${SQL_ESPECIFICADOR} ORDER BY m.nome`)).rows;
 
   // ── Busca dos três campos (cliente, especificador, obra) ──
   app.get('/admin/pedidos/buscar', authAdmin, async (req, res) => {
@@ -35,9 +37,9 @@ module.exports = function montar(app, d) {
         const r = await pool.query(`SELECT id, codigo, nome, colecao FROM almare_obras WHERE ${OBRA_VISIVEL} ORDER BY nome`);
         itens = r.rows.filter(o => bate(o.nome + ' ' + o.codigo + ' ' + (o.colecao || ''))).map(o => ({ id: o.id, titulo: o.nome, sub: [o.codigo, o.colecao].filter(Boolean).join(' · '), img: '/obra-imagem/' + o.id + '.jpg' }));
       } else if (req.query.tipo === 'especificador') {
-        itens = (await especificadores()).filter(m => bate(m.nome + ' ' + (m.apelido || ''))).map(m => ({ id: m.id, titulo: m.apelido || m.nome, sub: [m.apelido && m.nome, m.cidade].filter(Boolean).join(' · ') }));
+        itens = (await especificadores()).filter(m => bate(m.nome + ' ' + (m.apelido || ''))).map(m => ({ id: m.id, titulo: m.dois, sub: m.cidade || '' }));
       } else {
-        const r = await pool.query(`SELECT m.id, m.nome, m.email, m.documento, m.cidade, m.apelido, i.id AS esp_id, COALESCE(i.apelido, i.nome) AS esp_nome FROM circulo_membros m
+        const r = await pool.query(`SELECT m.id, m.nome, m.email, m.documento, m.cidade, m.apelido, i.id AS esp_id, ${DOIS_NOMES('i')} AS esp_nome FROM circulo_membros m
           LEFT JOIN circulo_membros i ON i.id=m.indicado_por AND ${SQL_ESPECIFICADOR.replace('m.id', 'i.id')} ORDER BY m.nome`);
         itens = r.rows.filter(m => bate(m.nome + ' ' + (m.apelido || '') + ' ' + (m.email || ''), m.documento)).map(m => ({ id: m.id, titulo: m.nome, sub: [m.apelido, m.email, m.cidade].filter(Boolean).join(' · '), esp: m.esp_id ? { id: m.esp_id, titulo: m.esp_nome } : null }));
       }
@@ -60,8 +62,8 @@ module.exports = function montar(app, d) {
 
   // ── Lista ──
   app.get('/admin/pedidos', authAdmin, async (req, res) => {
-    const r = await pool.query(`SELECT p.id, p.numero, p.status, p.total, p.criado_em, p.comissao_percentual, c.nome AS cliente, COALESCE(m.apelido, m.nome) AS membro,
-        t.valor AS comissao, COALESCE(b.apelido, b.nome) AS beneficiario,
+    const r = await pool.query(`SELECT p.id, p.numero, p.status, p.total, p.criado_em, p.comissao_percentual, c.nome AS cliente, ${DOIS_NOMES('m')} AS membro,
+        t.valor AS comissao, ${DOIS_NOMES('b')} AS beneficiario,
         (SELECT string_agg(o.nome, ', ') FROM circulo_pedido_itens i JOIN almare_obras o ON o.id=i.obra_id WHERE i.pedido_id=p.id) AS obras,
         (SELECT SUM(ROUND(i.subtotal*COALESCE(p.comissao_percentual,0),2)) FROM circulo_pedido_itens i WHERE i.pedido_id=p.id) AS prevista
       FROM circulo_pedidos p JOIN circulo_membros m ON m.id=p.membro_id LEFT JOIN circulo_membros c ON c.id=p.cliente_membro_id
@@ -217,10 +219,10 @@ module.exports = function montar(app, d) {
   // ── Pedido ──
   app.get('/admin/pedidos/:id(\\d+)', authAdmin, async (req, res) => {
     const id = parseInt(req.params.id);
-    const p = (await pool.query(`SELECT p.*, c.nome AS cliente, COALESCE(m.apelido, m.nome) AS membro FROM circulo_pedidos p JOIN circulo_membros m ON m.id=p.membro_id LEFT JOIN circulo_membros c ON c.id=p.cliente_membro_id WHERE p.id=$1 AND p.status<>'CARRINHO'`, [id])).rows[0];
+    const p = (await pool.query(`SELECT p.*, c.nome AS cliente, ${DOIS_NOMES('m')} AS membro FROM circulo_pedidos p JOIN circulo_membros m ON m.id=p.membro_id LEFT JOIN circulo_membros c ON c.id=p.cliente_membro_id WHERE p.id=$1 AND p.status<>'CARRINHO'`, [id])).rows[0];
     if (!p) return res.redirect('/admin/pedidos');
     const it = (await pool.query(`SELECT i.*, o.nome AS obra FROM circulo_pedido_itens i JOIN almare_obras o ON o.id=i.obra_id WHERE i.pedido_id=$1 ORDER BY i.id`, [id])).rows;
-    const t = (await pool.query(`SELECT COALESCE(b.apelido, b.nome) AS nome, SUM(t.valor_beneficio) AS valor, MIN(t.disponivel_em) AS em FROM circulo_transacoes t JOIN circulo_membros b ON b.id=t.membro_id WHERE t.pedido_id=$1 GROUP BY b.id, b.nome, b.apelido`, [id])).rows[0];
+    const t = (await pool.query(`SELECT ${DOIS_NOMES('b')} AS nome, SUM(t.valor_beneficio) AS valor, MIN(t.disponivel_em) AS em FROM circulo_transacoes t JOIN circulo_membros b ON b.id=t.membro_id WHERE t.pedido_id=$1 GROUP BY b.id, b.nome, b.apelido`, [id])).rows[0];
     const prevista = it.reduce((s, i) => s + cent(Number(i.subtotal) * Number(p.comissao_percentual || 0)), 0);
     const com = t ? Number(t.valor) : prevista, aberto = p.status === 'AGUARDANDO_PAGAMENTO', cancelado = p.status === 'CANCELADO';
     const link = aberto && p.lancado_admin ? BASE_URL + '/pedido/' + await garantirLinkPublico(id) : '';
@@ -276,7 +278,7 @@ module.exports = function montar(app, d) {
     const l = (await especificadores()).filter(e => e.id !== m.id);
     return `<div class="card" style="margin-bottom:20px;"><h3 style="font-size:18px;margin-bottom:8px;">Especificador deste cliente</h3>
       <p style="font-size:12px;color:#a49c8e;line-height:1.6;margin-bottom:16px;">As compras deste membro geram comissão para o especificador escolhido. Quem entra pelo convite de um especificador já vem ligado a ele.</p>
-      <form method="POST" action="/admin/membros/${m.id}/especificador"><div class="field"><select name="especificador_id" aria-label="Especificador deste cliente"><option value="">Nenhum</option>${l.map(e => `<option value="${e.id}"${e.id === m.indicado_por ? ' selected' : ''}>${esc((e.apelido ? e.apelido + ' · ' : '') + e.nome)}</option>`).join('')}</select></div><button class="btn btn-outline">Salvar especificador</button></form></div>`;
+      <form method="POST" action="/admin/membros/${m.id}/especificador"><div class="field"><select name="especificador_id" aria-label="Especificador deste cliente"><option value="">Nenhum</option>${l.map(e => `<option value="${e.id}"${e.id === m.indicado_por ? ' selected' : ''}>${esc(e.dois)}</option>`).join('')}</select></div><button class="btn btn-outline">Salvar especificador</button></form></div>`;
   }
   return { campoEspecificador };
 };
