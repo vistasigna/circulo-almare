@@ -683,15 +683,28 @@ async function concederBonusPedido(pedidoId){
     const jaExiste = await pool.query('SELECT 1 FROM circulo_transacoes WHERE pedido_id=$1 LIMIT 1',[pedidoId]);
     if(jaExiste.rows.length) return;
 
-    const funcoes = await pool.query(
-      `SELECT f.slug FROM circulo_membro_funcoes mf JOIN circulo_funcoes f ON f.id=mf.funcao_id WHERE mf.membro_id=$1 AND mf.ativo=true`,
-      [pedido.membro_id]
-    );
-    const slugs = funcoes.rows.map(r=>r.slug);
-    let taxa = null;
-    if(slugs.includes('especificador')) taxa = 0.10;
-    else if(slugs.includes('embaixador')) taxa = 0.05;
-    if(!taxa) return; // quem processou não tem função que gera cashback
+    let taxa = null, beneficiario = pedido.membro_id;
+    if(pedido.comissao_percentual != null){
+      taxa = parseFloat(pedido.comissao_percentual); // pedido lançado pelo admin: a taxa já veio definida (0 = sem comissão)
+    } else {
+      const funcoes = await pool.query(
+        `SELECT f.slug FROM circulo_membro_funcoes mf JOIN circulo_funcoes f ON f.id=mf.funcao_id WHERE mf.membro_id=$1 AND mf.ativo=true`,
+        [pedido.membro_id]
+      );
+      const slugs = funcoes.rows.map(r=>r.slug);
+      if(slugs.includes('especificador')) taxa = 0.10;
+      else if(slugs.includes('embaixador')) taxa = 0.05;
+      else {
+        // Cliente comprou por conta própria: a comissão é do especificador que o convidou
+        const esp = await pool.query(
+          `SELECT c.indicado_por FROM circulo_membros c
+             JOIN circulo_membro_funcoes mf ON mf.membro_id=c.indicado_por AND mf.ativo=true
+             JOIN circulo_funcoes f ON f.id=mf.funcao_id AND f.slug='especificador'
+            WHERE c.id=$1 LIMIT 1`, [pedido.cliente_membro_id || pedido.membro_id]);
+        if(esp.rows.length){ taxa = 0.10; beneficiario = esp.rows[0].indicado_por; }
+      }
+    }
+    if(!taxa) return; // venda sem comissão
 
     const itensRes = await pool.query('SELECT * FROM circulo_pedido_itens WHERE pedido_id=$1',[pedidoId]);
     if(!itensRes.rows.length) return;
@@ -703,11 +716,11 @@ async function concederBonusPedido(pedidoId){
       await pool.query(
         `INSERT INTO circulo_transacoes (membro_id, obra_id, pedido_id, valor_obra, modalidade, percentual, valor_beneficio, status, disponivel_em)
          VALUES ($1,$2,$3,$4,'cashback',$5,$6,'pendente',$7)`,
-        [pedido.membro_id, item.obra_id, pedidoId, item.subtotal, taxa, valorBeneficio, disponivelEm]
+        [beneficiario, item.obra_id, pedidoId, item.subtotal, taxa, valorBeneficio, disponivelEm]
       );
       await pool.query(
         'UPDATE circulo_saldo_credito SET saldo_total = saldo_total + $1 WHERE membro_id=$2',
-        [valorBeneficio, pedido.membro_id]
+        [valorBeneficio, beneficiario]
       );
     }
   }catch(e){
@@ -997,91 +1010,13 @@ app.get('/', (req,res) => {
   res.redirect('/catalogo');   // almare.art.br aberto: visitante entra direto nas obras
 });
 app.get('/versao', (req,res) => res.json({ versao: 'XYZ789', tabela_precos: true, alm001_excluido: true, deploy: new Date().toISOString() }));
-app.get('/convite', (req,res) => res.redirect('/convite/geral'));
-
-app.get('/convite/:codigo', async (req,res) => {
-  const {codigo} = req.params;
-  let conviteId=null, nomeIndicador='';
-  if (codigo !== 'geral') {
-    try {
-      const r = await pool.query('SELECT cc.id,cm.nome FROM circulo_convites cc JOIN circulo_membros cm ON cm.id=cc.membro_id WHERE cc.codigo=$1 AND cc.ativo=true',[codigo]);
-      if (r.rows.length) { conviteId=r.rows[0].id; nomeIndicador=r.rows[0].nome; }
-    } catch {}
-  }
-  res.send(`<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Círculo ALMARE</title>${tagGA4()}
-  <style>
-    @import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,500;1,300;1,400&family=Inter:wght@300;400;500&display=swap');
-    *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
-    :root{--bg:#0a0a0a;--gold:#c9a96e;--gold-light:#e8d5b0;--text:#e8e8e8;--muted:#555;--border:#1a1a1a}
-    body{background:var(--bg);color:var(--text);font-family:'Inter',sans-serif;min-height:100vh;display:flex;flex-direction:column;}
-    
-    /* HEADER */
-    .header{padding:32px 48px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--border);}
-    .logo-img{height:26px;width:auto;display:block}
-    .logo{font-family:'Cormorant Garamond',serif;font-size:20px;letter-spacing:.4em;color:var(--gold);text-transform:uppercase;}
-    .header-login{font-size:11px;letter-spacing:.15em;text-transform:uppercase;color:var(--muted);text-decoration:none;transition:color .2s;}
-    .header-login:hover{color:var(--gold);}
-
-    /* HERO */
-    .hero{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:80px 24px;text-align:center;}
-    .indicador{font-size:11px;letter-spacing:.3em;text-transform:uppercase;color:var(--gold);margin-bottom:48px;opacity:.8;}
-    .hero-titulo{font-family:'Cormorant Garamond',serif;font-size:clamp(36px,5vw,56px);font-weight:300;line-height:1.15;margin-bottom:12px;max-width:640px;}
-    .hero-titulo em{font-style:italic;color:var(--gold);}
-    .hero-sub{font-size:15px;color:var(--muted);line-height:1.9;max-width:440px;margin:40px auto 0;}
-    .hero-sub strong{color:#888;font-weight:400;}
-
-    /* CTA */
-    .cta-area{margin-top:64px;display:flex;flex-direction:column;align-items:center;gap:20px;}
-    .btn-entrar{display:inline-block;padding:18px 56px;background:var(--gold);color:#000;font-family:'Inter',sans-serif;font-size:11px;letter-spacing:.25em;text-transform:uppercase;font-weight:500;text-decoration:none;border-radius:2px;transition:background .2s;}
-    .btn-entrar:hover{background:var(--gold-light);}
-    .login-link{display:inline-block;padding:16px 56px;border:1px solid var(--border);color:var(--text);font-family:'Inter',sans-serif;font-size:11px;letter-spacing:.25em;text-transform:uppercase;text-decoration:none;border-radius:2px;transition:all .2s;}
-    .login-link:hover{border-color:var(--gold);color:var(--gold);}
-
-    /* RODAPÉ */
-    .footer{padding:24px 48px;border-top:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;}
-    .footer-txt{font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--muted);}
-
-    @media(max-width:600px){.header{padding:24px}.footer{padding:20px 24px;flex-direction:column;gap:8px;text-align:center}}
-  </style></head>
-  <body>
-    <header class="header">
-      <img class="logo-img" src="/marca/almare-branca.png" alt="ALMARE">
-      <a href="/login" class="header-login">Entrar na minha conta</a>
-    </header>
-
-    <main class="hero">
-      ${nomeIndicador ? `<p class="indicador">Você foi convidado por ${nomeIndicador}</p>` : ''}
-
-      <h1 class="hero-titulo">
-        Uma obra não é uma compra.<br>
-        <em>É uma escolha de permanência.</em>
-      </h1>
-
-      <p class="hero-sub">
-        A ALMARE reúne obras autorais de edição limitada.<br>
-        <strong>O Círculo é a comunidade de quem carrega essa proposta adiante.</strong><br>
-        Não é um programa. É pertencimento.
-      </p>
-
-      <div class="cta-area">
-        <a href="/cadastro-passo2?convite=${conviteId||''}" class="btn-entrar">Quero entrar no Círculo</a>
-        <a href="/login" class="login-link">Já sou membro</a>
-      </div>
-    </main>
-
-    <footer class="footer">
-      <span class="footer-txt">ALMARE · Círculo</span>
-      <span class="footer-txt">Obras autorais de edição limitada</span>
-    </footer>
-  </body></html>`);
-});
+const { conviteDoCadastro, blocoConvite, COOKIE_CONVITE } = require('./almare-convite')(app, { pool, esc, tagGA4, BASE_URL, OBRA_VISIVEL });
 
 // ════════════════════════════════════════════════════════════════
 // PASSO 2 — DADOS PESSOAIS
 // ════════════════════════════════════════════════════════════════
 app.get('/cadastro-passo2', (req,res) => {
-  const convite = req.query.convite||'';
+  const convite = esc(req.query.convite||'');
   res.send(html('Seus dados', `
     <div class="container-sm">
       <div class="steps">
@@ -1223,8 +1158,13 @@ app.post('/cadastro-passo2', async (req,res) => {
     await pool.query('INSERT INTO circulo_links_aquisicao (membro_id,codigo) VALUES ($1,$2)',[mid,crypto.randomBytes(6).toString('hex')]);
     await pool.query(`INSERT INTO circulo_passaporte_eventos (membro_id,tipo,descricao) VALUES ($1,'entrada',$2)`,[mid,`${nome} entrou para o Círculo ALMARE`]);
 
-    // Registra convite
-    if (convite_id) await pool.query('UPDATE circulo_convites SET usos=usos+1 WHERE id=$1',[convite_id]);
+    // Registra convite e guarda QUEM convidou: se for especificador, as compras deste membro geram comissão pra ele
+    const convidou = await conviteDoCadastro(req, convite_id);
+    if (convidou) {
+      await pool.query('UPDATE circulo_convites SET usos=usos+1 WHERE id=$1',[convidou.id]).catch(e=>console.error('Usos do convite:', e.message));
+      await pool.query('UPDATE circulo_membros SET indicado_por=$1 WHERE id=$2',[convidou.membro_id, mid]).catch(e=>console.error('Gravar quem convidou:', e.message));
+      res.clearCookie(COOKIE_CONVITE);
+    }
 
     // Cadastro do grupo (Vista Signa): automático, em segundo plano, sem duplicar
     sincronizarMembroEmSegundoPlano(mid);
@@ -3359,7 +3299,7 @@ app.get('/meus-pedidos', authMembro, async(req,res)=>{
   const ehEspec = slugs.includes('especificador');
 
   const r = await pool.query(`
-    SELECT p.id, p.numero, p.status, p.total, p.criado_em, p.membro_id, p.cliente_membro_id,
+    SELECT p.id, p.numero, p.status, p.total, p.criado_em, p.membro_id, p.cliente_membro_id, p.lancado_admin,
            m.nome as membro_nome, c.nome as cliente_nome, c.documento as cliente_documento
     FROM circulo_pedidos p
     LEFT JOIN circulo_membros m ON m.id = p.membro_id
@@ -3423,8 +3363,8 @@ app.get('/meus-pedidos', authMembro, async(req,res)=>{
         ${p.status === 'AGUARDANDO_PAGAMENTO' ? `
           <div style="display:flex;gap:8px;margin-top:14px;">
             <a href="/pedido-interno/${p.id}/pagar" class="btn btn-primary" style="flex:1;">Pagar agora</a>
-            <button type="button" onclick="editarPedido(${p.id})" class="btn btn-outline">Editar</button>
-            <button type="button" onclick="cancelarPedido(${p.id})" class="btn btn-outline" style="color:#e77;border-color:#e77;">Cancelar</button>
+            ${p.lancado_admin ? '' : `<button type="button" onclick="editarPedido(${p.id})" class="btn btn-outline">Editar</button>
+            <button type="button" onclick="cancelarPedido(${p.id})" class="btn btn-outline" style="color:#e77;border-color:#e77;">Cancelar</button>`}
           </div>` : ''}
       </div>`;
   }).join('');
@@ -3694,7 +3634,7 @@ app.post('/carrinho/definir-cliente', authMembro, async(req,res)=>{
     // Busca o pedido mais recente do membro que ainda pode receber cliente (carrinho aberto
     // ou aguardando pagamento) — nunca um pedido antigo/esquecido de uma tentativa anterior.
     const pedido = await pool.query(
-      `SELECT id, cliente_membro_id FROM circulo_pedidos WHERE membro_id=$1 AND status IN ('CARRINHO','AGUARDANDO_PAGAMENTO') ORDER BY criado_em DESC LIMIT 1`,
+      `SELECT id, cliente_membro_id FROM circulo_pedidos WHERE membro_id=$1 AND lancado_admin IS NOT TRUE AND status IN ('CARRINHO','AGUARDANDO_PAGAMENTO') ORDER BY criado_em DESC LIMIT 1`,
       [req.membro.id]
     );
     if(!pedido.rows.length) return res.json({ erro:'Carrinho não encontrado.' });
@@ -3985,7 +3925,7 @@ app.post('/pedido-interno/:id/cancelar', authMembro, async(req,res)=>{
   try{
     const pedidoId = parseInt(req.params.id);
     const r = await pool.query(
-      `UPDATE circulo_pedidos SET status='CANCELADO' WHERE id=$1 AND (membro_id=$2 OR cliente_membro_id=$2) AND status='AGUARDANDO_PAGAMENTO' RETURNING id`,
+      `UPDATE circulo_pedidos SET status='CANCELADO' WHERE id=$1 AND (membro_id=$2 OR cliente_membro_id=$2) AND lancado_admin IS NOT TRUE AND status='AGUARDANDO_PAGAMENTO' RETURNING id`,
       [pedidoId, req.membro.id]
     );
     if(!r.rows.length) return res.json({ erro:'Não foi possível cancelar este pedido.' });
@@ -4001,7 +3941,7 @@ app.post('/pedido-interno/:id/reabrir', authMembro, async(req,res)=>{
     const pedidoId = parseInt(req.params.id);
     const r = await pool.query(
       `UPDATE circulo_pedidos SET status='CARRINHO', checkout_url=NULL, link_publico=NULL
-       WHERE id=$1 AND (membro_id=$2 OR cliente_membro_id=$2) AND status='AGUARDANDO_PAGAMENTO' RETURNING id`,
+       WHERE id=$1 AND (membro_id=$2 OR cliente_membro_id=$2) AND lancado_admin IS NOT TRUE AND status='AGUARDANDO_PAGAMENTO' RETURNING id`,
       [pedidoId, req.membro.id]
     );
     if(!r.rows.length) return res.json({ erro:'Não foi possível reabrir este pedido.' });
@@ -4070,7 +4010,7 @@ app.get('/pedido-interno/:id/confirmado', authMembro, async(req,res)=>{
 });
 
 app.get('/carrinho/finalizar', authMembro, async(req,res)=>{
-  const pedidoRes = await pool.query(`SELECT * FROM circulo_pedidos WHERE membro_id=$1 AND status IN ('CARRINHO','AGUARDANDO_PAGAMENTO') ORDER BY criado_em DESC LIMIT 1`,[req.membro.id]);
+  const pedidoRes = await pool.query(`SELECT * FROM circulo_pedidos WHERE membro_id=$1 AND lancado_admin IS NOT TRUE AND status IN ('CARRINHO','AGUARDANDO_PAGAMENTO') ORDER BY criado_em DESC LIMIT 1`,[req.membro.id]);
   if(!pedidoRes.rows.length) return res.redirect('/carrinho');
   const pedido = pedidoRes.rows[0];
   if(!pedido.cliente_membro_id) return res.redirect('/carrinho');
@@ -4119,7 +4059,7 @@ app.get('/carrinho/finalizar', authMembro, async(req,res)=>{
 
 app.post('/carrinho/gerar-link', authMembro, async(req,res)=>{
   try{
-    const pedidoRes = await pool.query(`SELECT id FROM circulo_pedidos WHERE membro_id=$1 AND status IN ('CARRINHO','AGUARDANDO_PAGAMENTO') ORDER BY criado_em DESC LIMIT 1`,[req.membro.id]);
+    const pedidoRes = await pool.query(`SELECT id FROM circulo_pedidos WHERE membro_id=$1 AND lancado_admin IS NOT TRUE AND status IN ('CARRINHO','AGUARDANDO_PAGAMENTO') ORDER BY criado_em DESC LIMIT 1`,[req.membro.id]);
     if(!pedidoRes.rows.length) return res.json({ erro:'Pedido não encontrado.' });
     const token = await garantirLinkPublico(pedidoRes.rows[0].id);
     res.json({ linkPublico: BASE_URL+'/pedido/'+token });
@@ -4128,7 +4068,7 @@ app.post('/carrinho/gerar-link', authMembro, async(req,res)=>{
 
 app.post('/carrinho/pagamento/checkout', authMembro, async(req,res)=>{
   try{
-    const pedidoRes = await pool.query(`SELECT id FROM circulo_pedidos WHERE membro_id=$1 AND status IN ('CARRINHO','AGUARDANDO_PAGAMENTO') ORDER BY criado_em DESC LIMIT 1`,[req.membro.id]);
+    const pedidoRes = await pool.query(`SELECT id FROM circulo_pedidos WHERE membro_id=$1 AND lancado_admin IS NOT TRUE AND status IN ('CARRINHO','AGUARDANDO_PAGAMENTO') ORDER BY criado_em DESC LIMIT 1`,[req.membro.id]);
     if(!pedidoRes.rows.length) return res.json({ erro:'Pedido não encontrado.' });
     res.json({ url: await criarCheckoutPedido(pedidoRes.rows[0].id, 'membro') });
   }catch(e){ console.error('Checkout carrinho:', e.message); res.json({ erro: e.message }); }
@@ -5052,10 +4992,13 @@ app.post('/sugestoes',authMembro,async(req,res)=>{
 
 // ─── CONVIDAR ─────────────────────────────────────────────────────────────────
 app.get('/meu-convite',authMembro,async(req,res)=>{
-  const conv=await pool.query('SELECT * FROM circulo_convites WHERE membro_id=$1 LIMIT 1',[req.membro.id]);
-  const c=conv.rows[0];
-  const link=c?`${BASE_URL}/convite/${c.codigo}`:'';
-  res.send(html('Convidar',`${await navBar('convidar', await temFuncaoComImpacto(req.membro.id), await ehEspecificador(req.membro.id))}<h2 style="font-size:28px;margin-bottom:8px;">Seu link de convite</h2><p style="color:var(--muted);margin-bottom:32px;">Compartilhe com quem acredita que pertence ao Círculo.</p><div class="card"><div style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:var(--muted);margin-bottom:12px;">Link pessoal</div><div style="background:#0d0d0d;border:1px solid var(--border);border-radius:3px;padding:14px;font-size:13px;word-break:break-all;margin-bottom:16px;">${link}</div><button onclick="navigator.clipboard.writeText('${link}');this.textContent='Copiado ✓'" class="btn btn-outline">Copiar link</button><div style="margin-top:20px;font-size:12px;color:var(--muted)">${c?c.usos:0} pessoa(s) entrou pela sua indicação</div></div>`,true));
+  const c=(await pool.query('SELECT c.codigo, c.usos, m.nome FROM circulo_convites c JOIN circulo_membros m ON m.id=c.membro_id WHERE c.membro_id=$1 AND c.ativo=true ORDER BY c.id LIMIT 1',[req.membro.id])).rows[0];
+  const espec=await ehEspecificador(req.membro.id);
+  const nav=navBar('convidar', await temFuncaoComImpacto(req.membro.id), espec);
+  res.send(html('Convidar',`${nav}<div class="container-sm" style="padding:0;"><h2 style="font-size:30px;margin-bottom:8px;">Convidar para o Círculo</h2>
+    <p style="color:#a49c8e;line-height:1.7;margin-bottom:24px;">${espec?'Escreva o nome do seu cliente e envie. Quem entra pelo seu convite fica ligado a você.':'Escreva o nome da pessoa e envie o convite para quem você acredita que pertence ao Círculo.'}</p>
+    ${c?blocoConvite([{nome:c.nome,link:`${BASE_URL}/convite/${c.codigo}`}]):'<div class="msg-erro">Seu convite ainda não foi criado. Fale com a ALMARE.</div>'}
+    <p style="margin-top:20px;font-size:13px;color:#a49c8e;">${c&&c.usos?(c.usos==1?'1 pessoa entrou':c.usos+' pessoas entraram')+' pelo seu convite.':'Ninguém entrou pelo seu convite ainda.'}</p></div>`,true));
 });
 
 // ════════════════════════════════════════════════════════════════
@@ -5202,6 +5145,7 @@ app.get('/admin/modelos-3d', authAdmin, async(req,res)=>{
 
 
 const instagramAlmare = require('./almare-instagram')(app, { pool, authAdmin, html, esc });
+const { campoEspecificador } = require('./almare-lancar')(app, { pool, authAdmin, html, esc, OBRA_VISIVEL, MOLDURA_NOME, tamanhosDaObra, confirmarPagamentoPedido, garantirLinkPublico, blocoConvite, BASE_URL });
 require('./almare-fila')(app, { pool, authAdmin, html, esc, instagram: instagramAlmare });
 app.get('/admin',authAdmin,async(req,res)=>{
   // Estado REAL do cadastro do grupo: grava uma pessoa de teste? Não basta "tem token".
@@ -5285,6 +5229,11 @@ app.get('/admin',authAdmin,async(req,res)=>{
       <h2 style="font-size:24px;">Painel do Círculo</h2>
       <a href="/admin/logout" class="btn btn-outline" style="padding:8px 16px;font-size:10px;">Sair</a>
     </div>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:32px;">
+      <a href="/admin/pedidos/novo" class="btn btn-primary">Lançar pedido</a>
+      <a href="/admin/pedidos" class="btn btn-outline">Ver pedidos</a>
+      <a href="/admin/convidar" class="btn btn-outline">Convidar cliente</a>
+    </div>
     <div class="grid-3" style="margin-bottom:32px;">
       <div class="stat-box"><div class="num">${pendentes.rows.length}</div><div class="lbl">Funções pendentes</div></div>
       <div class="stat-box"><div class="num">${membros.rows.length}</div><div class="lbl">Membros ativos</div></div>
@@ -5367,7 +5316,7 @@ app.post('/admin/pedidos/:id/confirmar-pagamento', authAdmin, async(req,res)=>{
   try{
     await confirmarPagamentoPedido(parseInt(req.params.id), { origem:'MANUAL_ADMIN' });
   }catch(e){ console.error('Confirmar pagamento manual:', e.message); }
-  res.redirect('/admin');
+  res.redirect(req.body && req.body.voltar==='pedido' ? '/admin/pedidos/'+parseInt(req.params.id) : '/admin');
 });
 
 // Gera um pedido de teste (R$1 por padrao) pelo caminho REAL do sistema — mesma criacao de pedido,
@@ -5443,6 +5392,7 @@ app.get('/admin/membros/:id/editar', authAdmin, async(req,res)=>{
         <p style="font-size:12px;color:var(--muted);margin-bottom:8px;">Conceda ou remova funções diretamente — inclusive Embaixador e Especificador, que não podem mais ser solicitadas pelo próprio membro.</p>
         ${funcoesHtml}
       </div>
+      ${await campoEspecificador(m)}
       <div class="card">
         <form method="POST" action="/admin/membros/${m.id}/editar">
           <div class="field"><label>Nome</label><input name="nome" required value="${esc(m.nome)}"></div>
@@ -5746,6 +5696,10 @@ async function garantirColunasPagamento(){
   let falhas = 0;
   for(const sql of [
     `ALTER TABLE circulo_pedidos ADD COLUMN IF NOT EXISTS checkout_url TEXT`,
+    // pedido lançado pelo admin (almare-lancar.js) e quem convidou cada membro (almare-convite.js)
+    `ALTER TABLE circulo_pedidos ADD COLUMN IF NOT EXISTS lancado_admin BOOLEAN`,
+    `ALTER TABLE circulo_pedidos ADD COLUMN IF NOT EXISTS comissao_percentual NUMERIC(5,4)`,
+    `ALTER TABLE circulo_membros ADD COLUMN IF NOT EXISTS indicado_por INTEGER REFERENCES circulo_membros(id) ON DELETE SET NULL`,
     `ALTER TABLE circulo_pedidos ADD COLUMN IF NOT EXISTS pagamento_transacao_nsu VARCHAR(100)`,
     `ALTER TABLE circulo_pedidos ADD COLUMN IF NOT EXISTS pagamento_recibo_url TEXT`,
     `ALTER TABLE circulo_pedidos ADD COLUMN IF NOT EXISTS pagamento_valor_pago NUMERIC(12,2)`,
