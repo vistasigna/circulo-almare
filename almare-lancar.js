@@ -13,7 +13,7 @@ function lerValor(v){
 }
 
 module.exports = function montar(app, d) {
-  const { pool, authAdmin, html, esc, OBRA_VISIVEL, MOLDURA_NOME, tamanhosDaObra, confirmarPagamentoPedido, garantirLinkPublico, blocoConvite, BASE_URL } = d;
+  const { pool, authAdmin, html, esc, OBRA_VISIVEL, MOLDURA_NOME, tamanhosDaObra, confirmarPagamentoPedido, garantirLinkPublico, blocoConvite, nomeConvidado, BASE_URL } = d;
   const brl = v => 'R$ ' + Number(v || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const norm = s => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   const dataBR = v => v ? new Date(v).toLocaleDateString('pt-BR', { timeZone: 'America/Fortaleza' }) : '';
@@ -22,7 +22,7 @@ module.exports = function montar(app, d) {
   const selo = s => { const x = STATUS[s] || [s, 'badge-muted']; return `<span class="badge ${x[1]}" style="white-space:nowrap;">${esc(x[0])}</span>`; };
 
   const SQL_ESPECIFICADOR = `EXISTS (SELECT 1 FROM circulo_membro_funcoes mf JOIN circulo_funcoes f ON f.id=mf.funcao_id WHERE mf.membro_id=m.id AND mf.ativo=true AND f.slug='especificador')`;
-  const especificadores = async () => (await pool.query(`SELECT m.id, m.nome, m.cidade FROM circulo_membros m WHERE ${SQL_ESPECIFICADOR} ORDER BY m.nome`)).rows;
+  const especificadores = async () => (await pool.query(`SELECT m.id, m.nome, m.apelido, m.cidade FROM circulo_membros m WHERE ${SQL_ESPECIFICADOR} ORDER BY m.nome`)).rows;
 
   // ── Busca dos três campos (cliente, especificador, obra) ──
   app.get('/admin/pedidos/buscar', authAdmin, async (req, res) => {
@@ -35,11 +35,11 @@ module.exports = function montar(app, d) {
         const r = await pool.query(`SELECT id, codigo, nome, colecao FROM almare_obras WHERE ${OBRA_VISIVEL} ORDER BY nome`);
         itens = r.rows.filter(o => bate(o.nome + ' ' + o.codigo + ' ' + (o.colecao || ''))).map(o => ({ id: o.id, titulo: o.nome, sub: [o.codigo, o.colecao].filter(Boolean).join(' · '), img: '/obra-imagem/' + o.id + '.jpg' }));
       } else if (req.query.tipo === 'especificador') {
-        itens = (await especificadores()).filter(m => bate(m.nome)).map(m => ({ id: m.id, titulo: m.nome, sub: m.cidade || '' }));
+        itens = (await especificadores()).filter(m => bate(m.nome + ' ' + (m.apelido || ''))).map(m => ({ id: m.id, titulo: m.apelido || m.nome, sub: [m.apelido && m.nome, m.cidade].filter(Boolean).join(' · ') }));
       } else {
-        const r = await pool.query(`SELECT m.id, m.nome, m.email, m.documento, m.cidade, i.id AS esp_id, i.nome AS esp_nome FROM circulo_membros m
+        const r = await pool.query(`SELECT m.id, m.nome, m.email, m.documento, m.cidade, m.apelido, i.id AS esp_id, COALESCE(i.apelido, i.nome) AS esp_nome FROM circulo_membros m
           LEFT JOIN circulo_membros i ON i.id=m.indicado_por AND ${SQL_ESPECIFICADOR.replace('m.id', 'i.id')} ORDER BY m.nome`);
-        itens = r.rows.filter(m => bate(m.nome + ' ' + (m.email || ''), m.documento)).map(m => ({ id: m.id, titulo: m.nome, sub: [m.email, m.cidade].filter(Boolean).join(' · '), esp: m.esp_id ? { id: m.esp_id, titulo: m.esp_nome } : null }));
+        itens = r.rows.filter(m => bate(m.nome + ' ' + (m.apelido || '') + ' ' + (m.email || ''), m.documento)).map(m => ({ id: m.id, titulo: m.nome, sub: [m.apelido, m.email, m.cidade].filter(Boolean).join(' · '), esp: m.esp_id ? { id: m.esp_id, titulo: m.esp_nome } : null }));
       }
       res.json({ itens: itens.slice(0, 20), total: itens.length });
     } catch (e) { console.error('Buscar (lançar pedido):', e.message); res.status(500).json({ erro: 'Não foi possível buscar agora. Tente de novo.' }); }
@@ -51,17 +51,17 @@ module.exports = function montar(app, d) {
 
   // ── Convidar cliente ──
   app.get('/admin/convidar', authAdmin, async (req, res) => {
-    const r = await pool.query(`SELECT m.nome, (SELECT codigo FROM circulo_convites c WHERE c.membro_id=m.id AND c.ativo=true ORDER BY id LIMIT 1) AS codigo FROM circulo_membros m WHERE ${SQL_ESPECIFICADOR} ORDER BY m.nome`);
+    const r = await pool.query(`SELECT m.id, m.nome, m.apelido, (SELECT codigo FROM circulo_convites c WHERE c.membro_id=m.id AND c.ativo=true ORDER BY id LIMIT 1) AS codigo FROM circulo_membros m WHERE ${SQL_ESPECIFICADOR} ORDER BY m.nome`);
     const op = [{ rotulo: 'Eu, pela ALMARE', nome: 'Anderson', casa: true, link: BASE_URL + '/convite/geral' }]
-      .concat(r.rows.filter(m => m.codigo).map(m => ({ rotulo: m.nome + ' (especificador)', nome: m.nome, link: BASE_URL + '/convite/' + m.codigo })));
+      .concat(r.rows.filter(m => m.codigo).map(m => ({ rotulo: (m.apelido ? m.apelido + ' · ' : '') + m.nome + ' (especificador)', nome: m.apelido || m.nome, completo: m.nome, apelido: m.apelido || '', salvar: '/admin/membros/' + m.id + '/apelido', link: BASE_URL + '/convite/' + m.codigo })));
     res.send(html('Convidar', `<div class="container-sm" style="padding:0;">${voltar('/admin', 'Painel')}<h2 style="font-size:30px;margin-bottom:8px;">Convidar para o Círculo</h2>
       <p style="color:#a49c8e;line-height:1.7;margin-bottom:24px;">Se o cliente é de um especificador, escolha o nome dele. O especificador também encontra o próprio convite em “Convidar”, na conta dele.</p>${blocoConvite(op)}</div>`));
   });
 
   // ── Lista ──
   app.get('/admin/pedidos', authAdmin, async (req, res) => {
-    const r = await pool.query(`SELECT p.id, p.numero, p.status, p.total, p.criado_em, p.comissao_percentual, c.nome AS cliente, m.nome AS membro,
-        t.valor AS comissao, b.nome AS beneficiario,
+    const r = await pool.query(`SELECT p.id, p.numero, p.status, p.total, p.criado_em, p.comissao_percentual, c.nome AS cliente, COALESCE(m.apelido, m.nome) AS membro,
+        t.valor AS comissao, COALESCE(b.apelido, b.nome) AS beneficiario,
         (SELECT string_agg(o.nome, ', ') FROM circulo_pedido_itens i JOIN almare_obras o ON o.id=i.obra_id WHERE i.pedido_id=p.id) AS obras,
         (SELECT SUM(ROUND(i.subtotal*COALESCE(p.comissao_percentual,0),2)) FROM circulo_pedido_itens i WHERE i.pedido_id=p.id) AS prevista
       FROM circulo_pedidos p JOIN circulo_membros m ON m.id=p.membro_id LEFT JOIN circulo_membros c ON c.id=p.cliente_membro_id
@@ -217,10 +217,10 @@ module.exports = function montar(app, d) {
   // ── Pedido ──
   app.get('/admin/pedidos/:id(\\d+)', authAdmin, async (req, res) => {
     const id = parseInt(req.params.id);
-    const p = (await pool.query(`SELECT p.*, c.nome AS cliente, m.nome AS membro FROM circulo_pedidos p JOIN circulo_membros m ON m.id=p.membro_id LEFT JOIN circulo_membros c ON c.id=p.cliente_membro_id WHERE p.id=$1 AND p.status<>'CARRINHO'`, [id])).rows[0];
+    const p = (await pool.query(`SELECT p.*, c.nome AS cliente, COALESCE(m.apelido, m.nome) AS membro FROM circulo_pedidos p JOIN circulo_membros m ON m.id=p.membro_id LEFT JOIN circulo_membros c ON c.id=p.cliente_membro_id WHERE p.id=$1 AND p.status<>'CARRINHO'`, [id])).rows[0];
     if (!p) return res.redirect('/admin/pedidos');
     const it = (await pool.query(`SELECT i.*, o.nome AS obra FROM circulo_pedido_itens i JOIN almare_obras o ON o.id=i.obra_id WHERE i.pedido_id=$1 ORDER BY i.id`, [id])).rows;
-    const t = (await pool.query(`SELECT b.nome, SUM(t.valor_beneficio) AS valor, MIN(t.disponivel_em) AS em FROM circulo_transacoes t JOIN circulo_membros b ON b.id=t.membro_id WHERE t.pedido_id=$1 GROUP BY b.nome`, [id])).rows[0];
+    const t = (await pool.query(`SELECT COALESCE(b.apelido, b.nome) AS nome, SUM(t.valor_beneficio) AS valor, MIN(t.disponivel_em) AS em FROM circulo_transacoes t JOIN circulo_membros b ON b.id=t.membro_id WHERE t.pedido_id=$1 GROUP BY b.id, b.nome, b.apelido`, [id])).rows[0];
     const prevista = it.reduce((s, i) => s + cent(Number(i.subtotal) * Number(p.comissao_percentual || 0)), 0);
     const com = t ? Number(t.valor) : prevista, aberto = p.status === 'AGUARDANDO_PAGAMENTO', cancelado = p.status === 'CANCELADO';
     const link = aberto && p.lancado_admin ? BASE_URL + '/pedido/' + await garantirLinkPublico(id) : '';
@@ -268,11 +268,15 @@ module.exports = function montar(app, d) {
     await pool.query('UPDATE circulo_membros SET indicado_por=$1 WHERE id=$2 AND ($1::int IS NULL OR $1::int<>id)', [esp, id]);
     res.redirect('/admin/membros/' + id + '/editar?ok=1');
   });
+  app.post('/admin/membros/:id(\\d+)/apelido', authAdmin, async (req, res) => {
+    try { const apelido = nomeConvidado(req.body.apelido); await pool.query('UPDATE circulo_membros SET apelido=$1 WHERE id=$2', [apelido || null, parseInt(req.params.id)]); res.json({ apelido }); }
+    catch (e) { console.error('Salvar apelido:', e.message); res.status(500).json({ erro: 'Não foi possível salvar agora.' }); }
+  });
   async function campoEspecificador(m){
     const l = (await especificadores()).filter(e => e.id !== m.id);
     return `<div class="card" style="margin-bottom:20px;"><h3 style="font-size:18px;margin-bottom:8px;">Especificador deste cliente</h3>
       <p style="font-size:12px;color:#a49c8e;line-height:1.6;margin-bottom:16px;">As compras deste membro geram comissão para o especificador escolhido. Quem entra pelo convite de um especificador já vem ligado a ele.</p>
-      <form method="POST" action="/admin/membros/${m.id}/especificador"><div class="field"><select name="especificador_id" aria-label="Especificador deste cliente"><option value="">Nenhum</option>${l.map(e => `<option value="${e.id}"${e.id === m.indicado_por ? ' selected' : ''}>${esc(e.nome)}</option>`).join('')}</select></div><button class="btn btn-outline">Salvar especificador</button></form></div>`;
+      <form method="POST" action="/admin/membros/${m.id}/especificador"><div class="field"><select name="especificador_id" aria-label="Especificador deste cliente"><option value="">Nenhum</option>${l.map(e => `<option value="${e.id}"${e.id === m.indicado_por ? ' selected' : ''}>${esc((e.apelido ? e.apelido + ' · ' : '') + e.nome)}</option>`).join('')}</select></div><button class="btn btn-outline">Salvar especificador</button></form></div>`;
   }
   return { campoEspecificador };
 };

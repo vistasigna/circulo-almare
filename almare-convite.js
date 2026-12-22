@@ -97,7 +97,7 @@ module.exports = function montar(app, { pool, esc, tagGA4, BASE_URL, OBRA_VISIVE
     let conviteId = '', quem = '', obras = [];
     if (codigo !== 'geral') {
       try {
-        const r = await pool.query('SELECT cc.id, cm.nome FROM circulo_convites cc JOIN circulo_membros cm ON cm.id=cc.membro_id WHERE cc.codigo=$1 AND cc.ativo=true', [codigo]);
+        const r = await pool.query('SELECT cc.id, COALESCE(cm.apelido, cm.nome) AS nome FROM circulo_convites cc JOIN circulo_membros cm ON cm.id=cc.membro_id WHERE cc.codigo=$1 AND cc.ativo=true', [codigo]);
         if (r.rows.length) {
           conviteId = r.rows[0].id; quem = r.rows[0].nome;
           // Se a pessoa for ver as obras antes e se cadastrar outro dia, continua valendo quem convidou
@@ -302,6 +302,8 @@ var b=document.getElementById('fechar'); b.onpointerenter=b.onfocus=b.onpointerd
     <div class="card" id="bloco-convite">
       ${opcoes.length > 1 ? `<div class="field"><label for="cv-quem">Quem está convidando</label><select id="cv-quem">${opcoes.map((o, i) => `<option value="${i}">${esc(o.rotulo)}</option>`).join('')}</select>
       <p id="cv-nota" style="font-size:12px;color:#a49c8e;margin-top:8px;line-height:1.6;"></p></div>` : ''}
+      <div class="field" id="cv-chamado" hidden><label for="cv-apelido" id="cv-rotulo"></label><input id="cv-apelido" maxlength="40" placeholder="O nome do dia a dia. Ex.: Júnior" autocomplete="off">
+      <p id="cv-salvo" role="status" style="font-size:12px;color:#a49c8e;margin-top:8px;line-height:1.6;"></p></div>
       <div class="field"><label for="cv-nome">Nome de quem vai receber</label><input id="cv-nome" maxlength="40" placeholder="Ex.: Maria" autocomplete="off"></div>
       <div class="field"><label for="cv-msg">Mensagem (pode ajustar antes de enviar)</label><textarea id="cv-msg" style="min-height:300px;line-height:1.6;"></textarea></div>
       <div style="display:flex;gap:12px;flex-wrap:wrap;">
@@ -322,11 +324,18 @@ var b=document.getElementById('fechar'); b.onpointerenter=b.onfocus=b.onpointerd
         $('cv-ver').href=link();
         if($('cv-nota')) $('cv-nota').textContent=daCasa?'Quem entrar por este convite não fica ligado a nenhum especificador.':'Quem entrar por este convite fica ligado a '+o.nome+', e as compras dessa pessoa geram comissão para ele(a).';
       }
-      $('cv-nome').oninput=montar; $('cv-nome').onchange=function(){SINAL=Math.random().toString(36).slice(2,8);montar()}; if(quem) quem.onchange=montar; montar();
+      // Nome pelo qual quem convida é conhecido: grava sozinho e já entra na mensagem e no convite
+      function chamado(){ var o=atual(); $('cv-chamado').hidden=!o.salvar; if(!o.salvar) return; $('cv-rotulo').textContent=o.eu?'Como você gosta de ser chamado':'Como '+o.completo+' é conhecido(a)'; $('cv-apelido').value=o.apelido;
+        $('cv-salvo').textContent=o.apelido?'É assim que o convite chega assinado.':'Sem isso, o convite chega assinado com o nome completo.' }
+      $('cv-apelido').oninput=function(){ var o=atual(); o.nome=this.value.trim()||o.completo; montar(); $('cv-salvo').textContent='' };
+      $('cv-apelido').onchange=function(){ var o=atual(); $('cv-salvo').textContent='Salvando...';
+        fetch(o.salvar,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({apelido:this.value})}).then(function(r){return r.json()}).then(function(d){ if(d.erro) throw 0; o.apelido=d.apelido; o.nome=d.apelido||o.completo; if(atual()===o){montar();chamado();$('cv-salvo').textContent='Salvo. '+$('cv-salvo').textContent} })
+        .catch(function(){ if(atual()===o) $('cv-salvo').textContent='Não foi possível salvar. Atualize a página e tente de novo.' }) };
+      $('cv-nome').oninput=montar; $('cv-nome').onchange=function(){SINAL=Math.random().toString(36).slice(2,8);montar()}; if(quem) quem.onchange=function(){montar();chamado()}; montar(); chamado();
       $('cv-zap').onclick=function(){ window.open('https://wa.me/?text='+encodeURIComponent($('cv-msg').value),'_blank','noopener'); };
       $('cv-copiar').onclick=function(){ var b=this; function ok(){ b.textContent='Mensagem copiada'; setTimeout(function(){b.textContent='Copiar mensagem'},2500); }
         navigator.clipboard.writeText($('cv-msg').value).then(ok,function(){ $('cv-msg').select(); document.execCommand('copy'); ok(); }); };
     })();</script>`;
   }
-  return { conviteDoCadastro, blocoConvite, COOKIE_CONVITE };
+  return { conviteDoCadastro, blocoConvite, nomeConvidado, COOKIE_CONVITE };
 };

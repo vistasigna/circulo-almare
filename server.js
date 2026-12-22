@@ -1010,7 +1010,7 @@ app.get('/', (req,res) => {
   res.redirect('/catalogo');   // almare.art.br aberto: visitante entra direto nas obras
 });
 app.get('/versao', (req,res) => res.json({ versao: 'XYZ789', tabela_precos: true, alm001_excluido: true, deploy: new Date().toISOString() }));
-const { conviteDoCadastro, blocoConvite, COOKIE_CONVITE } = require('./almare-convite')(app, { pool, esc, tagGA4, BASE_URL, OBRA_VISIVEL });
+const { conviteDoCadastro, blocoConvite, nomeConvidado, COOKIE_CONVITE } = require('./almare-convite')(app, { pool, esc, tagGA4, BASE_URL, OBRA_VISIVEL });
 
 // ════════════════════════════════════════════════════════════════
 // PASSO 2 — DADOS PESSOAIS
@@ -1041,6 +1041,7 @@ app.get('/cadastro-passo2', (req,res) => {
         </div>
         <div id="campos-restantes" style="display:none;">
           <div class="field"><label>Nome completo / Razão social *</label><input name="nome" id="nome" required placeholder="Seu nome ou empresa"></div>
+          <div class="field"><label>Como gosta de ser chamado *</label><input name="apelido" id="apelido" required maxlength="40" placeholder="O nome do dia a dia. Ex.: Júnior"></div>
           <div class="grid-2">
             <div class="field"><label id="ie-label">RG / IE</label><input name="ie" id="ie" placeholder="Opcional"></div>
             <div class="field"><label>E-mail *</label><input name="email" id="email" type="email" required placeholder="seu@email.com"></div>
@@ -1130,6 +1131,7 @@ app.get('/cadastro-passo2', (req,res) => {
 });
 
 app.post('/cadastro-passo2', async (req,res) => {
+  const apelido = nomeConvidado(req.body.apelido) || null; // nome do dia a dia; o completo fica pra nota e pedido
   const {nome,documento,ie,email,telefone,celular,cep,endereco,numero,complemento,bairro,cidade,estado,convite_id,bling_id,senha,senha2} = req.body;
 
   if (senha !== senha2) return res.redirect(`/cadastro-passo2?convite=${convite_id||''}&erro=As+senhas+não+coincidem`);
@@ -1146,9 +1148,9 @@ app.post('/cadastro-passo2', async (req,res) => {
     const total = await pool.query('SELECT COUNT(*) FROM circulo_membros');
     const codigo = `ALM-${String(parseInt(total.rows[0].count)+1).padStart(4,'0')}`;
     const {rows} = await pool.query(
-      `INSERT INTO circulo_membros (nome,email,senha_hash,status,aprovado_em,codigo_membro,documento,ie,telefone,celular,cep,endereco,numero,complemento,bairro,cidade,estado)
-       VALUES ($1,$2,$3,'ativo',NOW(),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
-      [nome, email, hash, codigo, documento||null, ie||null, telefone||null, celular||null, cep||null, endereco||null, numero||null, complemento||null, bairro||null, cidade||null, estado||null]
+      `INSERT INTO circulo_membros (nome,email,senha_hash,status,aprovado_em,codigo_membro,documento,ie,telefone,celular,cep,endereco,numero,complemento,bairro,cidade,estado,apelido)
+       VALUES ($1,$2,$3,'ativo',NOW(),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
+      [nome, email, hash, codigo, documento||null, ie||null, telefone||null, celular||null, cep||null, endereco||null, numero||null, complemento||null, bairro||null, cidade||null, estado||null, apelido]
     );
     const mid = rows[0].id;
 
@@ -1519,6 +1521,7 @@ app.get('/meus-dados', authMembro, async(req,res)=>{
       <div class="field"><label>CPF / CNPJ</label><input value="${esc(m.documento||'—')}" disabled style="opacity:.5"></div>
       <hr class="divider">
       <form method="POST" action="/meus-dados">
+        <div class="field"><label>Como gosta de ser chamado</label><input name="apelido" maxlength="40" value="${esc(m.apelido||'')}" placeholder="O nome do dia a dia. Ex.: Júnior"></div>
         <div class="field"><label>E-mail *</label><input type="email" name="email" required value="${esc(m.email)}"></div>
         <div class="grid-2">
           <div class="field"><label>Telefone</label><input name="telefone" value="${esc(m.telefone||'')}" placeholder="(00) 0000-0000"></div>
@@ -1571,6 +1574,8 @@ app.post('/meus-dados', authMembro, async(req,res)=>{
       `UPDATE circulo_membros SET email=$1,telefone=$2,celular=$3,cep=$4,endereco=$5,numero=$6,complemento=$7,bairro=$8,cidade=$9,estado=$10 WHERE id=$11`,
       [email.trim(), telefone||null, celular||null, cep||null, endereco||null, numero||null, complemento||null, bairro||null, cidade||null, estado||null, req.membro.id]
     );
+
+    if(req.body.apelido !== undefined) await pool.query('UPDATE circulo_membros SET apelido=$1 WHERE id=$2',[nomeConvidado(req.body.apelido)||null, req.membro.id]);
 
     // Cadastro do grupo (Vista Signa): completa o mesmo cadastro, em segundo plano
     sincronizarMembroEmSegundoPlano(req.membro.id);
@@ -4991,13 +4996,17 @@ app.post('/sugestoes',authMembro,async(req,res)=>{
 });
 
 // ─── CONVIDAR ─────────────────────────────────────────────────────────────────
+app.post('/meu-convite/nome',authMembro,async(req,res)=>{
+  try{ const apelido=nomeConvidado(req.body.apelido); await pool.query('UPDATE circulo_membros SET apelido=$1 WHERE id=$2',[apelido||null, req.membro.id]); res.json({ apelido }); }
+  catch(e){ console.error('Salvar apelido:', e.message); res.status(500).json({ erro:'Não foi possível salvar agora.' }); }
+});
 app.get('/meu-convite',authMembro,async(req,res)=>{
-  const c=(await pool.query('SELECT c.codigo, c.usos, m.nome FROM circulo_convites c JOIN circulo_membros m ON m.id=c.membro_id WHERE c.membro_id=$1 AND c.ativo=true ORDER BY c.id LIMIT 1',[req.membro.id])).rows[0];
+  const c=(await pool.query('SELECT c.codigo, c.usos, m.nome, m.apelido FROM circulo_convites c JOIN circulo_membros m ON m.id=c.membro_id WHERE c.membro_id=$1 AND c.ativo=true ORDER BY c.id LIMIT 1',[req.membro.id])).rows[0];
   const espec=await ehEspecificador(req.membro.id);
   const nav=navBar('convidar', await temFuncaoComImpacto(req.membro.id), espec);
   res.send(html('Convidar',`${nav}<div class="container-sm" style="padding:0;"><h2 style="font-size:30px;margin-bottom:8px;">Convidar para o Círculo</h2>
     <p style="color:#a49c8e;line-height:1.7;margin-bottom:24px;">${espec?'Escreva o nome do seu cliente e envie. Quem entra pelo seu convite fica ligado a você.':'Escreva o nome da pessoa e envie o convite para quem você acredita que pertence ao Círculo.'}</p>
-    ${c?blocoConvite([{nome:c.nome,link:`${BASE_URL}/convite/${c.codigo}`}]):'<div class="msg-erro">Seu convite ainda não foi criado. Fale com a ALMARE.</div>'}
+    ${c?blocoConvite([{nome:c.apelido||c.nome,completo:c.nome,apelido:c.apelido||'',salvar:'/meu-convite/nome',eu:true,link:`${BASE_URL}/convite/${c.codigo}`}]):'<div class="msg-erro">Seu convite ainda não foi criado. Fale com a ALMARE.</div>'}
     <p style="margin-top:20px;font-size:13px;color:#a49c8e;">${c&&c.usos?(c.usos==1?'1 pessoa entrou':c.usos+' pessoas entraram')+' pelo seu convite.':'Ninguém entrou pelo seu convite ainda.'}</p></div>`,true));
 });
 
@@ -5145,7 +5154,7 @@ app.get('/admin/modelos-3d', authAdmin, async(req,res)=>{
 
 
 const instagramAlmare = require('./almare-instagram')(app, { pool, authAdmin, html, esc });
-const { campoEspecificador } = require('./almare-lancar')(app, { pool, authAdmin, html, esc, OBRA_VISIVEL, MOLDURA_NOME, tamanhosDaObra, confirmarPagamentoPedido, garantirLinkPublico, blocoConvite, BASE_URL });
+const { campoEspecificador } = require('./almare-lancar')(app, { pool, authAdmin, html, esc, OBRA_VISIVEL, MOLDURA_NOME, tamanhosDaObra, confirmarPagamentoPedido, garantirLinkPublico, blocoConvite, nomeConvidado, BASE_URL });
 require('./almare-fila')(app, { pool, authAdmin, html, esc, instagram: instagramAlmare });
 app.get('/admin',authAdmin,async(req,res)=>{
   // Estado REAL do cadastro do grupo: grava uma pessoa de teste? Não basta "tem token".
@@ -5396,6 +5405,7 @@ app.get('/admin/membros/:id/editar', authAdmin, async(req,res)=>{
       <div class="card">
         <form method="POST" action="/admin/membros/${m.id}/editar">
           <div class="field"><label>Nome</label><input name="nome" required value="${esc(m.nome)}"></div>
+          <div class="field"><label>Como gosta de ser chamado</label><input name="apelido" maxlength="40" value="${esc(m.apelido||'')}" placeholder="O nome do dia a dia. Ex.: Júnior"></div>
           <div class="field"><label>E-mail</label><input type="email" name="email" required value="${esc(m.email)}"></div>
           <div class="grid-2">
             <div class="field"><label>CPF/CNPJ</label><input name="documento" value="${esc(m.documento||'')}"></div>
@@ -5463,6 +5473,8 @@ app.post('/admin/membros/:id/editar', authAdmin, async(req,res)=>{
       `UPDATE circulo_membros SET nome=$1,email=$2,documento=$3,ie=$4,telefone=$5,celular=$6,cep=$7,endereco=$8,numero=$9,complemento=$10,bairro=$11,cidade=$12,estado=$13 WHERE id=$14`,
       [nome.trim(), email.trim(), documento||null, ie||null, telefone||null, celular||null, cep||null, endereco||null, numero||null, complemento||null, bairro||null, cidade||null, estado||null, req.params.id]
     );
+
+    if(req.body.apelido !== undefined) await pool.query('UPDATE circulo_membros SET apelido=$1 WHERE id=$2',[nomeConvidado(req.body.apelido)||null, req.params.id]);
 
     if(senha && senha.trim()){
       const hash = await bcrypt.hash(senha.trim(), 12);
@@ -5699,6 +5711,7 @@ async function garantirColunasPagamento(){
     // pedido lançado pelo admin (almare-lancar.js) e quem convidou cada membro (almare-convite.js)
     `ALTER TABLE circulo_pedidos ADD COLUMN IF NOT EXISTS lancado_admin BOOLEAN`,
     `ALTER TABLE circulo_pedidos ADD COLUMN IF NOT EXISTS comissao_percentual NUMERIC(5,4)`,
+    `ALTER TABLE circulo_membros ADD COLUMN IF NOT EXISTS apelido VARCHAR(40)`,
     `ALTER TABLE circulo_membros ADD COLUMN IF NOT EXISTS indicado_por INTEGER REFERENCES circulo_membros(id) ON DELETE SET NULL`,
     `ALTER TABLE circulo_pedidos ADD COLUMN IF NOT EXISTS pagamento_transacao_nsu VARCHAR(100)`,
     `ALTER TABLE circulo_pedidos ADD COLUMN IF NOT EXISTS pagamento_recibo_url TEXT`,
